@@ -217,14 +217,14 @@ label select {
 
 .toolbar {
   display: grid;
-  grid-template-columns: minmax(200px, 1fr) minmax(170px, 240px) auto auto minmax(250px, auto);
+  grid-template-columns: minmax(200px, 1fr) minmax(170px, 240px) auto minmax(420px, auto);
   gap: 12px;
   align-items: center;
 }
 
 .metadata-runner {
   display: grid;
-  grid-template-columns: minmax(190px, auto) auto;
+  grid-template-columns: minmax(190px, auto) auto auto;
   gap: 10px;
   align-items: center;
 }

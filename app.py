@@ -901,18 +901,8 @@ def run_metadata_job(
         job_manager.fail(job_id, human_error(exc))
 
 
-def metadata_job_title(
-    force_metadata: bool, force_llm_parse: bool, lookup_metadata: bool
-) -> str:
-    if not force_metadata:
-        return "刷新缺失/错误元数据"
-    if force_llm_parse and lookup_metadata:
-        return "刷新全部元数据"
-    if force_llm_parse:
-        return "刷新全部 LLM 结果"
-    if lookup_metadata:
-        return "刷新全部元数据结果"
-    return "刷新全部元数据"
+def metadata_job_title(force_metadata: bool) -> str:
+    return "刷新全部元数据" if force_metadata else "刷新元数据"
 
 
 def run_job_safe(job_id: str, target: Callable[..., None], *args: Any) -> None:
@@ -1461,8 +1451,8 @@ class Handler(BaseHTTPRequestHandler):
             settings = self.state.store.get_settings()
         force_llm_parse = bool(payload.get("force_llm_parse"))
         lookup_metadata = payload.get("refresh_metadata_lookup", True) is not False
-        force_metadata = bool(payload.get("force_metadata")) or force_llm_parse
-        title = metadata_job_title(force_metadata, force_llm_parse, lookup_metadata)
+        force_metadata = bool(payload.get("force_metadata"))
+        title = metadata_job_title(force_metadata)
         snapshot = job_manager.start("metadata", title)
         job_id = snapshot["job"]["id"]
         thread = threading.Thread(
