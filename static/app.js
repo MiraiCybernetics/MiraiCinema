@@ -7,6 +7,7 @@ const els = {
   clearCacheBtn: document.querySelector("#clearCacheBtn"),
   scanBtn: document.querySelector("#scanBtn"),
   metadataBtn: document.querySelector("#metadataBtn"),
+  metadataScrapeBtn: document.querySelector("#metadataScrapeBtn"),
   llmBtn: document.querySelector("#llmBtn"),
   searchInput: document.querySelector("#searchInput"),
   playerSelect: document.querySelector("#playerSelect"),
@@ -137,6 +138,7 @@ function setBusy(button, busy) {
 function setTaskBusy(busy) {
   els.scanBtn.disabled = busy;
   els.metadataBtn.disabled = busy;
+  els.metadataScrapeBtn.disabled = busy;
   els.llmBtn.disabled = busy;
 }
 
@@ -621,7 +623,7 @@ function scanMessage(result) {
 
 async function refreshMetadata(force = false) {
   setTaskBusy(true);
-  showMessage(force ? "已提交重新抓取全部元数据任务" : "已提交抓取缺失元数据任务");
+  showMessage(force ? "已提交重抓全部元数据任务，将复用 LLM 缓存" : "已提交抓取缺失元数据任务");
   try {
     await persistSettings();
     const snapshot = await api("/api/metadata/refresh", {
@@ -769,11 +771,8 @@ els.saveBtn.addEventListener("click", saveSettings);
 els.clearCacheBtn.addEventListener("click", clearVfsCache);
 els.scanBtn.addEventListener("click", scanVideos);
 els.metadataBtn.addEventListener("click", () => refreshMetadata(false));
+els.metadataScrapeBtn.addEventListener("click", () => refreshMetadata(true));
 els.llmBtn.addEventListener("click", refreshLlmParse);
-els.metadataBtn.addEventListener("contextmenu", (event) => {
-  event.preventDefault();
-  refreshMetadata(true);
-});
 els.startServeBtn.addEventListener("click", startServe);
 els.stopServeBtn.addEventListener("click", stopServe);
 els.cancelJobBtn.addEventListener("click", cancelJob);

@@ -731,7 +731,8 @@ def enrich_pending_videos(
                 "done": 0,
                 "total": len(pending),
                 "log": (
-                    f"元数据待处理 {len(pending)} 个，并发 {config.metadata_workers}，"
+                    f"元数据待处理 {len(pending)} 个，范围{'全部' if force else '缺失/失败'}，"
+                    f"并发 {config.metadata_workers}，"
                     f"LLM_RPM {config.llm_rpm}，"
                     f"LLM解析{'强制刷新' if force_llm_parse else '使用缓存'}"
                 ),
@@ -1438,7 +1439,10 @@ class Handler(BaseHTTPRequestHandler):
             settings = self.state.store.update_settings(payload)
         else:
             settings = self.state.store.get_settings()
-        snapshot = job_manager.start("metadata", "刷新元数据")
+        force_llm_parse = bool(payload.get("force_llm_parse"))
+        force_metadata = bool(payload.get("force_metadata")) or force_llm_parse
+        title = "重跑 LLM" if force_llm_parse else ("重抓元数据" if force_metadata else "刷新元数据")
+        snapshot = job_manager.start("metadata", title)
         job_id = snapshot["job"]["id"]
         thread = threading.Thread(
             target=run_job_safe,
@@ -1447,8 +1451,8 @@ class Handler(BaseHTTPRequestHandler):
                 run_metadata_job,
                 self.state.store,
                 dict(settings),
-                bool(payload.get("force_metadata")),
-                bool(payload.get("force_llm_parse")),
+                force_metadata,
+                force_llm_parse,
             ),
             daemon=True,
         )
