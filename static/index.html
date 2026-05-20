@@ -105,6 +105,17 @@
         </div>
 
         <div id="message" class="message hidden"></div>
+        <section id="jobPanel" class="job-panel hidden" aria-label="任务进度">
+          <div class="job-head">
+            <div>
+              <h2 id="jobTitle">任务进度</h2>
+              <p id="jobPhase">等待任务</p>
+            </div>
+            <strong id="jobPercent">0%</strong>
+          </div>
+          <progress id="jobProgress" max="100" value="0"></progress>
+          <pre id="jobLog" class="job-log"></pre>
+        </section>
         <div id="videoList" class="video-list"></div>
       </section>
     </main>

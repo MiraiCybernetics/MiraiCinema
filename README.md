@@ -47,6 +47,8 @@ python app.py --open --config "D:\path\to\rclone.conf" --remote "gdrive:Movies"
 LLM_API_KEY=...
 LLM_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
 LLM_MODEL=qwen3.6-plus
+LLM_RPM=60
+METADATA_WORKERS=16
 
 # 可选；有它时优先用 TMDb，中文标题、演员和海报覆盖率更高。
 TMDB_API_KEY=...
@@ -57,16 +59,21 @@ TMDB_LANGUAGE=zh-CN
 
 没有 `TMDB_API_KEY` 时会回退到 Wikidata 公共接口，能补充一部分中文名、年份、演员和图片。
 
+元数据任务默认 16 并发；LLM 请求会按 `LLM_RPM` 限制请求启动速率。
+
 ## 工作流
 
 1. 保存设置。
 2. 点击“扫描视频”，程序会调用 `rclone lsjson`，并把视频文件和元数据写入 `data/cloudcinema.db`。
 3. 点击“播放”，程序会启动 `rclone serve http`，生成本地 URL，再调用播放器打开。
 
+扫描和元数据刷新会在后台任务中执行，页面会显示进度条和滚动日志。rclone 枚举远程文件时只能显示“正在扫描”，等 `lsjson` 返回文件列表后才会显示具体文件数量；元数据阶段会逐条显示当前处理的视频。
+
 ## 数据文件
 
 - SQLite：`data/cloudcinema.db`
 - rclone serve 日志：`data/rclone-serve.log`
+- 扫描/元数据任务日志：`data/jobs.log`
 
 ## 说明
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import mimetypes
 import os
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 import webbrowser
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -18,7 +20,7 @@ from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from metadata import enrich_video_metadata, load_metadata_config
@@ -71,6 +73,126 @@ DEFAULT_SETTINGS = {
 serve_lock = threading.Lock()
 serve_process: subprocess.Popen[bytes] | None = None
 serve_log_handle: Any = None
+
+
+class JobManager:
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+        self.current: dict[str, Any] | None = None
+
+    def start(self, kind: str, title: str) -> dict[str, Any]:
+        with self.lock:
+            if self.current and self.current.get("status") == "running":
+                raise AppError("已有扫描任务正在运行，请等待完成。")
+            job = {
+                "id": uuid.uuid4().hex,
+                "kind": kind,
+                "title": title,
+                "status": "running",
+                "phase": "starting",
+                "message": "任务已启动",
+                "done": 0,
+                "total": 0,
+                "percent": 0,
+                "summary": {},
+                "logs": [],
+                "started_at": datetime.now(timezone.utc).isoformat(),
+                "finished_at": "",
+            }
+            self.current = job
+            self.log(job["id"], "任务已启动")
+            return self.snapshot()
+
+    def update(
+        self,
+        job_id: str,
+        *,
+        phase: str | None = None,
+        message: str | None = None,
+        done: int | None = None,
+        total: int | None = None,
+        summary: dict[str, Any] | None = None,
+        log: str | None = None,
+    ) -> None:
+        with self.lock:
+            job = self._job(job_id)
+            if not job:
+                return
+            if phase is not None:
+                job["phase"] = phase
+            if message is not None:
+                job["message"] = message
+            if done is not None:
+                job["done"] = max(0, done)
+            if total is not None:
+                job["total"] = max(0, total)
+            total_value = int(job.get("total") or 0)
+            done_value = int(job.get("done") or 0)
+            job["percent"] = (
+                min(100, int(done_value * 100 / total_value)) if total_value else 0
+            )
+            if summary:
+                job["summary"].update(summary)
+            if log:
+                self._append_log(job, log)
+
+    def finish(self, job_id: str, message: str, summary: dict[str, Any]) -> None:
+        with self.lock:
+            job = self._job(job_id)
+            if not job:
+                return
+            job["status"] = "done"
+            job["phase"] = "done"
+            job["message"] = message
+            job["summary"].update(summary)
+            job["finished_at"] = datetime.now(timezone.utc).isoformat()
+            if job.get("total"):
+                job["done"] = job["total"]
+            job["percent"] = 100
+            self._append_log(job, message)
+
+    def fail(self, job_id: str, error: str) -> None:
+        with self.lock:
+            job = self._job(job_id)
+            if not job:
+                return
+            job["status"] = "error"
+            job["phase"] = "error"
+            job["message"] = error
+            job["finished_at"] = datetime.now(timezone.utc).isoformat()
+            self._append_log(job, f"失败：{error}")
+
+    def log(self, job_id: str, message: str) -> None:
+        with self.lock:
+            job = self._job(job_id)
+            if job:
+                self._append_log(job, message)
+
+    def snapshot(self) -> dict[str, Any]:
+        with self.lock:
+            if not self.current:
+                return {"running": False, "job": None}
+            job = dict(self.current)
+            job["logs"] = list(self.current.get("logs") or [])
+            return {"running": job.get("status") == "running", "job": job}
+
+    def _job(self, job_id: str) -> dict[str, Any] | None:
+        if self.current and self.current.get("id") == job_id:
+            return self.current
+        return None
+
+    def _append_log(self, job: dict[str, Any], message: str) -> None:
+        stamp = datetime.now().strftime("%H:%M:%S")
+        line = f"[{stamp}] {message}"
+        logs = job.setdefault("logs", [])
+        logs.append(line)
+        del logs[:-300]
+        DATA_ROOT.mkdir(parents=True, exist_ok=True)
+        with open(DATA_ROOT / "jobs.log", "a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+
+
+job_manager = JobManager()
 
 
 @dataclass
@@ -418,8 +540,22 @@ def rclone_base_cmd(settings: dict[str, str]) -> list[str]:
     return [exe, "--config", str(resolve_config_path(settings["config_path"]))]
 
 
-def scan_videos(settings: dict[str, str]) -> list[dict[str, Any]]:
+ProgressCallback = Callable[[dict[str, Any]], None]
+
+
+def scan_videos(
+    settings: dict[str, str],
+    progress: ProgressCallback | None = None,
+) -> list[dict[str, Any]]:
     validate_settings(settings)
+    if progress:
+        progress(
+            {
+                "phase": "rclone",
+                "message": f"正在调用 rclone 扫描：{settings['remote_path']}",
+                "log": f"rclone lsjson {settings['remote_path']}",
+            }
+        )
     cmd = [
         *rclone_base_cmd(settings),
         "lsjson",
@@ -446,10 +582,30 @@ def scan_videos(settings: dict[str, str]) -> list[dict[str, Any]]:
     except json.JSONDecodeError as exc:
         raise AppError(f"rclone 返回的 JSON 无法解析：{exc}", 500) from exc
 
+    if progress:
+        progress(
+            {
+                "phase": "filter",
+                "message": f"rclone 返回 {len(items)} 个文件，正在筛选视频",
+                "done": 0,
+                "total": len(items),
+                "log": f"rclone 返回 {len(items)} 个文件",
+            }
+        )
+
     videos: list[dict[str, Any]] = []
-    for item in items:
+    for index, item in enumerate(items, start=1):
         rel_path = str(item.get("Path") or item.get("Name") or "")
         name = str(item.get("Name") or Path(rel_path).name)
+        if progress and (index == 1 or index % 50 == 0 or index == len(items)):
+            progress(
+                {
+                    "phase": "filter",
+                    "message": f"正在筛选视频 {index}/{len(items)}",
+                    "done": index,
+                    "total": len(items),
+                }
+            )
         if Path(name).suffix.lower() not in VIDEO_EXTENSIONS:
             continue
         mime_type = item.get("MimeType") or mimetypes.guess_type(name)[0] or ""
@@ -462,18 +618,53 @@ def scan_videos(settings: dict[str, str]) -> list[dict[str, Any]]:
                 "mod_time": str(item.get("ModTime") or ""),
             }
         )
+    if progress:
+        progress(
+            {
+                "phase": "index",
+                "message": f"筛选到 {len(videos)} 个视频，正在写入数据库",
+                "done": len(items),
+                "total": len(items),
+                "log": f"筛选到 {len(videos)} 个视频",
+            }
+        )
     return videos
 
 
-def enrich_pending_videos(store: Store, remote_path: str, force: bool = False) -> dict[str, int]:
+def enrich_pending_videos(
+    store: Store,
+    remote_path: str,
+    force: bool = False,
+    progress: ProgressCallback | None = None,
+) -> dict[str, int]:
     config = load_metadata_config(APP_ROOT)
     pending = store.videos_needing_metadata(remote_path, force=force)
     summary = {"metadata_total": len(pending), "metadata_done": 0, "metadata_failed": 0}
-    for video in pending:
+    summary_lock = threading.Lock()
+    if progress:
+        progress(
+            {
+                "phase": "metadata",
+                "message": f"需要处理 {len(pending)} 个元数据，并发 {config.metadata_workers}，LLM_RPM {config.llm_rpm}",
+                "done": 0,
+                "total": len(pending),
+                "log": f"元数据待处理 {len(pending)} 个，并发 {config.metadata_workers}，LLM_RPM {config.llm_rpm}",
+            }
+        )
+
+    def process_one(video: dict[str, Any]) -> tuple[bool, str, dict[str, Any] | None, str]:
+        if progress:
+            progress(
+                {
+                    "phase": "metadata",
+                    "log": f"开始元数据：{video['name']}",
+                }
+            )
         try:
             metadata = enrich_video_metadata(video, config)
             store.update_video_metadata(int(video["id"]), metadata)
-            summary["metadata_done"] += 1
+            title = metadata.get("display_title") or metadata.get("parsed_title") or video["name"]
+            return True, title, metadata, ""
         except Exception as exc:
             store.update_video_metadata(
                 int(video["id"]),
@@ -483,8 +674,118 @@ def enrich_pending_videos(store: Store, remote_path: str, force: bool = False) -
                     "enriched_at": datetime.now(timezone.utc).isoformat(),
                 },
             )
-            summary["metadata_failed"] += 1
+            return False, video["name"], None, str(exc)
+
+    if not pending:
+        return summary
+
+    completed = 0
+    max_workers = min(config.metadata_workers, len(pending))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = [executor.submit(process_one, video) for video in pending]
+        for future in concurrent.futures.as_completed(futures):
+            ok, title, _metadata, error = future.result()
+            with summary_lock:
+                completed += 1
+                if ok:
+                    summary["metadata_done"] += 1
+                else:
+                    summary["metadata_failed"] += 1
+                progress_summary = dict(summary)
+            if progress:
+                if ok:
+                    message = f"元数据完成 {completed}/{len(pending)}：{title}"
+                    log = f"完成元数据：{title}"
+                else:
+                    message = f"元数据失败 {completed}/{len(pending)}：{title}"
+                    log = f"元数据失败：{title} - {error}"
+                progress(
+                    {
+                        "phase": "metadata",
+                        "message": message,
+                        "done": completed,
+                        "total": len(pending),
+                        "summary": progress_summary,
+                        "log": log,
+                    }
+                )
     return summary
+
+
+def update_job_from_progress(job_id: str, payload: dict[str, Any]) -> None:
+    job_manager.update(
+        job_id,
+        phase=payload.get("phase"),
+        message=payload.get("message"),
+        done=payload.get("done"),
+        total=payload.get("total"),
+        summary=payload.get("summary"),
+        log=payload.get("log"),
+    )
+
+
+def run_scan_job(
+    job_id: str,
+    store: Store,
+    settings: dict[str, str],
+    force_metadata: bool,
+) -> None:
+    summary: dict[str, Any] = {}
+    try:
+        videos = scan_videos(
+            settings,
+            progress=lambda payload: update_job_from_progress(job_id, payload),
+        )
+        job_manager.update(
+            job_id,
+            phase="index",
+            message="正在更新视频索引",
+            done=0,
+            total=len(videos),
+            log="开始写入 SQLite 索引",
+        )
+        result = store.replace_videos(settings["remote_path"], videos)
+        summary.update(result)
+        job_manager.update(
+            job_id,
+            phase="index",
+            message=f"索引完成：{result['count']} 个视频",
+            done=result["count"],
+            total=result["count"],
+            summary=result,
+            log=f"索引完成：{result['count']} 个视频，重复 {result['duplicates']} 个",
+        )
+
+        metadata_result = {"metadata_total": 0, "metadata_done": 0, "metadata_failed": 0}
+        if settings.get("metadata_enabled", "1") == "1":
+            metadata_result = enrich_pending_videos(
+                store,
+                settings["remote_path"],
+                force=force_metadata,
+                progress=lambda payload: update_job_from_progress(job_id, payload),
+            )
+        summary.update(metadata_result)
+        job_manager.finish(job_id, "扫描任务完成", summary)
+    except Exception as exc:
+        job_manager.fail(job_id, human_error(exc))
+
+
+def run_metadata_job(
+    job_id: str,
+    store: Store,
+    settings: dict[str, str],
+    force_metadata: bool,
+) -> None:
+    try:
+        result = enrich_pending_videos(
+            store,
+            settings["remote_path"],
+            force=force_metadata,
+            progress=lambda payload: update_job_from_progress(job_id, payload),
+        )
+        job_manager.finish(job_id, "元数据任务完成", result)
+    except Exception as exc:
+        job_manager.fail(job_id, human_error(exc))
 
 
 def process_alive(proc: subprocess.Popen[bytes] | None) -> bool:
@@ -775,6 +1076,8 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/serve/status":
                 settings = self.state.store.get_settings()
                 self.send_json(serve_status(settings))
+            elif path == "/api/job/status":
+                self.send_json(job_manager.snapshot())
             elif path == "/api/video-url":
                 self.handle_video_url(parsed.query)
             else:
@@ -879,19 +1182,20 @@ class Handler(BaseHTTPRequestHandler):
             settings = self.state.store.update_settings(payload)
         else:
             settings = self.state.store.get_settings()
-        videos = scan_videos(settings)
-        result = self.state.store.replace_videos(settings["remote_path"], videos)
-        metadata_result = {"metadata_total": 0, "metadata_done": 0, "metadata_failed": 0}
-        if settings.get("metadata_enabled", "1") == "1":
-            force = bool(payload.get("force_metadata"))
-            metadata_result = enrich_pending_videos(
+        snapshot = job_manager.start("scan", "扫描视频")
+        job_id = snapshot["job"]["id"]
+        thread = threading.Thread(
+            target=run_scan_job,
+            args=(
+                job_id,
                 self.state.store,
-                settings["remote_path"],
-                force=force,
-            )
-        self.send_json(
-            {"remote_path": settings["remote_path"], **result, **metadata_result}
+                dict(settings),
+                bool(payload.get("force_metadata")),
+            ),
+            daemon=True,
         )
+        thread.start()
+        self.send_json(snapshot, 202)
 
     def handle_metadata_refresh(self) -> None:
         payload = self.read_json()
@@ -899,13 +1203,20 @@ class Handler(BaseHTTPRequestHandler):
             settings = self.state.store.update_settings(payload)
         else:
             settings = self.state.store.get_settings()
-        force = bool(payload.get("force_metadata"))
-        result = enrich_pending_videos(
-            self.state.store,
-            settings["remote_path"],
-            force=force,
+        snapshot = job_manager.start("metadata", "刷新元数据")
+        job_id = snapshot["job"]["id"]
+        thread = threading.Thread(
+            target=run_metadata_job,
+            args=(
+                job_id,
+                self.state.store,
+                dict(settings),
+                bool(payload.get("force_metadata")),
+            ),
+            daemon=True,
         )
-        self.send_json({"remote_path": settings["remote_path"], **result})
+        thread.start()
+        self.send_json(snapshot, 202)
 
     def handle_video_url(self, query_string: str) -> None:
         params = parse_qs(query_string)

@@ -211,6 +211,60 @@ label select {
   color: var(--danger);
 }
 
+.job-panel {
+  margin-bottom: 16px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 12px;
+  background: #ffffff;
+}
+
+.job-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.job-head h2 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.job-head p {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.job-head strong {
+  white-space: nowrap;
+  font-size: 13px;
+}
+
+.job-panel progress {
+  width: 100%;
+  height: 12px;
+  accent-color: var(--accent);
+}
+
+.job-log {
+  max-height: 190px;
+  margin: 12px 0 0;
+  overflow: auto;
+  border: 1px solid #edf0f4;
+  border-radius: 6px;
+  padding: 10px;
+  background: #f8fafc;
+  color: #303741;
+  font-family: Consolas, "Cascadia Mono", monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+
 .hidden {
   display: none;
 }
@@ -317,6 +371,11 @@ label select {
   align-items: center;
   gap: 12px;
   margin-bottom: 10px;
+  cursor: pointer;
+}
+
+.series-group.is-collapsed .series-header {
+  margin-bottom: 0;
 }
 
 .series-header h3 {
@@ -330,6 +389,21 @@ label select {
   object-fit: cover;
   border: 1px solid var(--line);
   border-radius: 6px;
+}
+
+.series-toggle {
+  margin-left: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 7px 10px;
+  background: #ffffff;
+  color: var(--text);
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.series-group.is-collapsed .series-content {
+  display: none;
 }
 
 .season-block {

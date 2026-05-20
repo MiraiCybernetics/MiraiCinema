@@ -10,6 +10,12 @@ const els = {
   videoCount: document.querySelector("#videoCount"),
   serveState: document.querySelector("#serveState"),
   message: document.querySelector("#message"),
+  jobPanel: document.querySelector("#jobPanel"),
+  jobTitle: document.querySelector("#jobTitle"),
+  jobPhase: document.querySelector("#jobPhase"),
+  jobPercent: document.querySelector("#jobPercent"),
+  jobProgress: document.querySelector("#jobProgress"),
+  jobLog: document.querySelector("#jobLog"),
   videoList: document.querySelector("#videoList"),
   rclonePath: document.querySelector("#rclonePath"),
   configPath: document.querySelector("#configPath"),
@@ -30,6 +36,7 @@ let state = {
   players: [],
   videos: [],
   total: 0,
+  jobTimer: 0,
 };
 
 async function api(path, options = {}) {
@@ -106,6 +113,62 @@ function showMessage(text, isError = false) {
 
 function setBusy(button, busy) {
   button.disabled = busy;
+}
+
+function setTaskBusy(busy) {
+  els.scanBtn.disabled = busy;
+  els.metadataBtn.disabled = busy;
+}
+
+function renderJob(snapshot) {
+  const job = snapshot && snapshot.job;
+  if (!job) {
+    els.jobPanel.classList.add("hidden");
+    setTaskBusy(false);
+    return;
+  }
+
+  els.jobPanel.classList.remove("hidden");
+  els.jobTitle.textContent = job.title || "任务进度";
+  els.jobPhase.textContent = job.message || job.phase || "";
+  const percent = Number(job.percent || 0);
+  els.jobProgress.value = percent;
+  els.jobPercent.textContent = job.total
+    ? `${percent}% (${job.done || 0}/${job.total})`
+    : job.status === "running"
+      ? "运行中"
+      : `${percent}%`;
+  els.jobLog.textContent = (job.logs || []).join("\n");
+  els.jobLog.scrollTop = els.jobLog.scrollHeight;
+  setTaskBusy(job.status === "running");
+
+  if (job.status === "error") {
+    showMessage(job.message || "任务失败", true);
+  } else if (job.status === "done") {
+    showMessage(jobSummaryMessage(job));
+  }
+}
+
+function jobSummaryMessage(job) {
+  const summary = job.summary || {};
+  if (job.kind === "metadata") {
+    const failedText = summary.metadata_failed ? `，失败 ${summary.metadata_failed} 个` : "";
+    return `元数据完成 ${summary.metadata_done || 0}/${summary.metadata_total || 0} 个${failedText}`;
+  }
+  return scanMessage(summary);
+}
+
+async function pollJobUntilDone() {
+  clearTimeout(state.jobTimer);
+  const snapshot = await api("/api/job/status");
+  renderJob(snapshot);
+  if (snapshot.running) {
+    state.jobTimer = window.setTimeout(() => {
+      pollJobUntilDone().catch((error) => showMessage(error.message, true));
+    }, 1000);
+    return;
+  }
+  await loadVideos();
 }
 
 function formatBytes(value) {
@@ -314,10 +377,12 @@ function renderSeriesGroup(episodes) {
   });
   const first = sorted[0];
   const group = document.createElement("article");
-  group.className = "series-group";
+  group.className = "series-group is-collapsed";
 
   const header = document.createElement("div");
   header.className = "series-header";
+  header.tabIndex = 0;
+  header.setAttribute("role", "button");
   if (first.poster_url) {
     const poster = document.createElement("img");
     poster.className = "series-poster";
@@ -335,7 +400,32 @@ function renderSeriesGroup(episodes) {
   meta.textContent = `${sorted.length} 集${first.metadata_source ? ` · 来源：${first.metadata_source}` : ""}`;
   titleWrap.append(title, meta);
   header.appendChild(titleWrap);
+
+  const toggle = document.createElement("span");
+  toggle.className = "series-toggle";
+  toggle.textContent = "展开";
+  header.appendChild(toggle);
   group.appendChild(header);
+
+  const content = document.createElement("div");
+  content.className = "series-content";
+
+  function setCollapsed(collapsed) {
+    group.classList.toggle("is-collapsed", collapsed);
+    toggle.textContent = collapsed ? "展开" : "收起";
+  }
+
+  function toggleGroup() {
+    setCollapsed(!group.classList.contains("is-collapsed"));
+  }
+
+  header.addEventListener("click", toggleGroup);
+  header.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      toggleGroup();
+    }
+  });
 
   const bySeason = new Map();
   for (const video of sorted) {
@@ -368,9 +458,10 @@ function renderSeriesGroup(episodes) {
       row.append(label, meta, actions);
       seasonBlock.appendChild(row);
     }
-    group.appendChild(seasonBlock);
+    content.appendChild(seasonBlock);
   }
 
+  group.appendChild(content);
   return group;
 }
 
@@ -391,12 +482,21 @@ async function loadInitial() {
   fillSettings(state.settings);
   renderPlayers(state.players, state.settings.player_id);
   await refreshServe();
+  await refreshJobStatus();
   await loadVideos();
 }
 
 async function refreshServe() {
   const status = await api("/api/serve/status");
   renderServe(status);
+}
+
+async function refreshJobStatus() {
+  const snapshot = await api("/api/job/status");
+  renderJob(snapshot);
+  if (snapshot.running) {
+    pollJobUntilDone().catch((error) => showMessage(error.message, true));
+  }
 }
 
 async function saveSettings() {
@@ -424,19 +524,18 @@ async function persistSettings() {
 }
 
 async function scanVideos() {
-  setBusy(els.scanBtn, true);
-  showMessage("正在扫描视频并提取元数据，文件较多时会需要一些时间");
+  setTaskBusy(true);
+  showMessage("扫描任务已提交");
   try {
-    const result = await api("/api/scan", {
+    const snapshot = await api("/api/scan", {
       method: "POST",
       body: JSON.stringify(formSettings()),
     });
-    await loadVideos();
-    showMessage(scanMessage(result));
+    renderJob(snapshot);
+    await pollJobUntilDone();
   } catch (error) {
     showMessage(error.message, true);
-  } finally {
-    setBusy(els.scanBtn, false);
+    setTaskBusy(false);
   }
 }
 
@@ -450,21 +549,19 @@ function scanMessage(result) {
 }
 
 async function refreshMetadata(force = false) {
-  setBusy(els.metadataBtn, true);
-  showMessage(force ? "正在重新抓取全部元数据" : "正在抓取缺失元数据");
+  setTaskBusy(true);
+  showMessage(force ? "已提交重新抓取全部元数据任务" : "已提交抓取缺失元数据任务");
   try {
     await persistSettings();
-    const result = await api("/api/metadata/refresh", {
+    const snapshot = await api("/api/metadata/refresh", {
       method: "POST",
       body: JSON.stringify({ ...formSettings(), force_metadata: force }),
     });
-    await loadVideos();
-    const failedText = result.metadata_failed ? `，失败 ${result.metadata_failed} 个` : "";
-    showMessage(`元数据完成 ${result.metadata_done}/${result.metadata_total} 个${failedText}`);
+    renderJob(snapshot);
+    await pollJobUntilDone();
   } catch (error) {
     showMessage(error.message, true);
-  } finally {
-    setBusy(els.metadataBtn, false);
+    setTaskBusy(false);
   }
 }
 

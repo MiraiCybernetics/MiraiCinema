@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -68,8 +69,29 @@ class MetadataConfig:
     llm_api_key: str
     llm_base_url: str
     llm_model: str
+    llm_rpm: int
     tmdb_api_key: str
     tmdb_language: str = "zh-CN"
+    metadata_workers: int = 16
+
+
+class RpmLimiter:
+    def __init__(self, rpm: int) -> None:
+        self.interval = 60.0 / max(1, rpm)
+        self.lock = threading.Lock()
+        self.next_at = 0.0
+
+    def wait(self) -> None:
+        with self.lock:
+            now = time.monotonic()
+            delay = max(0.0, self.next_at - now)
+            self.next_at = max(now, self.next_at) + self.interval
+        if delay:
+            time.sleep(delay)
+
+
+_llm_limiters: dict[tuple[str, str, int], RpmLimiter] = {}
+_llm_limiters_lock = threading.Lock()
 
 
 def load_dotenv(path: Path) -> None:
@@ -97,10 +119,12 @@ def load_metadata_config(app_root: Path) -> MetadataConfig:
         or os.getenv("DASHSCOPE_BASE_URL")
         or "https://dashscope.aliyuncs.com/compatible-mode/v1",
         llm_model=os.getenv("LLM_MODEL") or "qwen3.6-plus",
+        llm_rpm=env_int("LLM_RPM", 60, minimum=1),
         tmdb_api_key=os.getenv("TMDB_API_KEY")
         or os.getenv("TMDB_BEARER_TOKEN")
         or "",
         tmdb_language=os.getenv("TMDB_LANGUAGE") or "zh-CN",
+        metadata_workers=env_int("METADATA_WORKERS", 16, minimum=1, maximum=64),
     )
 
 
@@ -184,6 +208,7 @@ def parse_with_llm(video: dict[str, Any], config: MetadataConfig) -> dict[str, A
             "relative_path": video.get("rel_path") or "",
             "fallback_parse": fallback,
         }
+        llm_limiter(config).wait()
         response = client.responses.create(
             model=config.llm_model,
             input=[
@@ -642,6 +667,35 @@ def unique_strings(values: list[Any]) -> list[str]:
             seen.add(key)
             result.append(text)
     return result
+
+
+def env_int(
+    name: str,
+    default: int,
+    *,
+    minimum: int | None = None,
+    maximum: int | None = None,
+) -> int:
+    raw = os.getenv(name, "").strip()
+    try:
+        value = int(raw) if raw else default
+    except ValueError:
+        value = default
+    if minimum is not None:
+        value = max(minimum, value)
+    if maximum is not None:
+        value = min(maximum, value)
+    return value
+
+
+def llm_limiter(config: MetadataConfig) -> RpmLimiter:
+    key = (config.llm_base_url, config.llm_model, config.llm_rpm)
+    with _llm_limiters_lock:
+        limiter = _llm_limiters.get(key)
+        if limiter is None:
+            limiter = RpmLimiter(config.llm_rpm)
+            _llm_limiters[key] = limiter
+        return limiter
 
 
 def pick_label(labels: dict[str, Any], keys: list[str]) -> str:
