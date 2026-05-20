@@ -835,6 +835,13 @@ def run_metadata_job(
         job_manager.fail(job_id, human_error(exc))
 
 
+def run_job_safe(job_id: str, target: Callable[..., None], *args: Any) -> None:
+    try:
+        target(job_id, *args)
+    except BaseException as exc:
+        job_manager.fail(job_id, human_error(exc))
+
+
 def process_alive(proc: subprocess.Popen[bytes] | None) -> bool:
     return proc is not None and proc.poll() is None
 
@@ -1232,13 +1239,13 @@ class Handler(BaseHTTPRequestHandler):
         snapshot = job_manager.start("scan", "扫描视频")
         job_id = snapshot["job"]["id"]
         thread = threading.Thread(
-            target=run_scan_job,
+            target=run_job_safe,
             args=(
                 job_id,
+                run_scan_job,
                 self.state.store,
                 dict(settings),
                 bool(payload.get("force_metadata")),
-                bool(payload.get("force_llm_parse")),
             ),
             daemon=True,
         )
@@ -1254,12 +1261,14 @@ class Handler(BaseHTTPRequestHandler):
         snapshot = job_manager.start("metadata", "刷新元数据")
         job_id = snapshot["job"]["id"]
         thread = threading.Thread(
-            target=run_metadata_job,
+            target=run_job_safe,
             args=(
                 job_id,
+                run_metadata_job,
                 self.state.store,
                 dict(settings),
                 bool(payload.get("force_metadata")),
+                bool(payload.get("force_llm_parse")),
             ),
             daemon=True,
         )
