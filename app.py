@@ -5,6 +5,7 @@ import concurrent.futures
 import json
 import mimetypes
 import os
+import re
 import shutil
 import socket
 import sqlite3
@@ -410,47 +411,37 @@ class Store:
         limit: int = 500,
         offset: int = 0,
     ) -> dict[str, Any]:
-        where = "remote_path = ?"
-        params: list[Any] = [remote_path]
-        if query:
-            where += """
-                AND (
-                    name LIKE ? OR rel_path LIKE ? OR display_title LIKE ?
-                    OR chinese_title LIKE ? OR original_title LIKE ?
-                    OR parsed_title LIKE ?
-                )
-            """
-            like = f"%{query}%"
-            params.extend([like, like, like, like, like, like])
         limit = max(1, min(limit, 2000))
         offset = max(0, offset)
 
         with self.lock, self._connect() as conn:
-            total = conn.execute(
-                f"SELECT COUNT(*) AS count FROM videos WHERE {where}",
-                params,
-            ).fetchone()["count"]
             rows = conn.execute(
-                f"""
+                """
                 SELECT id, remote_path, rel_path, name, size, mime_type, mod_time,
                        scanned_at, media_type, parsed_title, parsed_year,
                        season_number, episode_number, episode_title,
                        display_title, chinese_title, original_title, release_year,
                        poster_url, overview, cast_json, metadata_source, metadata_id,
-                       metadata_status, metadata_error, enriched_at
+                       metadata_status, metadata_error, metadata_json, enriched_at
                 FROM videos
-                WHERE {where}
+                WHERE remote_path = ?
                 ORDER BY
                     COALESCE(NULLIF(display_title, ''), NULLIF(parsed_title, ''), name)
                     COLLATE NOCASE,
                     COALESCE(season_number, 0),
                     COALESCE(episode_number, 0),
                     name COLLATE NOCASE
-                LIMIT ? OFFSET ?
                 """,
-                [*params, limit, offset],
+                (remote_path,),
             ).fetchall()
-        return {"total": total, "items": [dict(row) for row in rows]}
+        items = [dict(row) for row in rows]
+        if query:
+            items = [item for item in items if video_matches_query(item, query)]
+        total = len(items)
+        page = items[offset : offset + limit]
+        for item in page:
+            item.pop("metadata_json", None)
+        return {"total": total, "items": page}
 
     def get_video(self, video_id: int) -> dict[str, Any] | None:
         with self.lock, self._connect() as conn:
@@ -1094,6 +1085,105 @@ def launch_player(settings: dict[str, str], player_id: str, url: str) -> None:
 def human_error(exc: BaseException) -> str:
     text = str(exc).strip()
     return text or exc.__class__.__name__
+
+
+def video_matches_query(video: dict[str, Any], query: str) -> bool:
+    query_text = normalize_search_text(query)
+    if not query_text["compact"]:
+        return not str(query or "").strip()
+    blob_text = normalize_search_text(video_search_blob(video))
+
+    if query_text["spaced"] and query_text["spaced"] in blob_text["spaced"]:
+        return True
+    if query_text["compact"] in blob_text["compact"]:
+        return True
+
+    tokens = [token for token in query_text["tokens"] if token]
+    if tokens and all(
+        token in blob_text["compact"] or token in blob_text["spaced"]
+        for token in tokens
+    ):
+        return True
+
+    compact = query_text["compact"]
+    return len(compact) >= 4 and is_subsequence(compact, blob_text["compact"])
+
+
+def video_search_blob(video: dict[str, Any]) -> str:
+    values: list[Any] = [
+        video.get("name"),
+        video.get("rel_path"),
+        video.get("mime_type"),
+        video.get("mod_time"),
+        video.get("media_type"),
+        video.get("parsed_title"),
+        video.get("parsed_year"),
+        video.get("season_number"),
+        video.get("episode_number"),
+        video.get("episode_title"),
+        video.get("display_title"),
+        video.get("chinese_title"),
+        video.get("original_title"),
+        video.get("release_year"),
+        video.get("overview"),
+        video.get("metadata_source"),
+        video.get("metadata_id"),
+        video.get("metadata_status"),
+        video.get("metadata_error"),
+        f"S{int(video.get('season_number') or 0):02d}"
+        if video.get("season_number")
+        else "",
+        f"E{int(video.get('episode_number') or 0):02d}"
+        if video.get("episode_number")
+        else "",
+    ]
+    values.extend(json_values(video.get("cast_json")))
+    values.extend(json_values(video.get("metadata_json")))
+    return " ".join(str(value) for value in values if value not in (None, ""))
+
+
+def json_values(raw: Any) -> list[str]:
+    if not raw:
+        return []
+    try:
+        value = json.loads(raw) if isinstance(raw, str) else raw
+    except json.JSONDecodeError:
+        return [str(raw)]
+    result: list[str] = []
+
+    def walk(item: Any) -> None:
+        if isinstance(item, dict):
+            for child in item.values():
+                walk(child)
+        elif isinstance(item, list):
+            for child in item:
+                walk(child)
+        elif item not in (None, ""):
+            result.append(str(item))
+
+    walk(value)
+    return result
+
+
+def normalize_search_text(value: Any) -> dict[str, Any]:
+    text = str(value or "").casefold()
+    spaced = re.sub(r"[\s._\-:/\\\[\](){}【】（）,，。;；:：|]+", " ", text)
+    spaced = re.sub(r"\s+", " ", spaced).strip()
+    compact = re.sub(r"[^\w\u3400-\u9fff]+", "", text, flags=re.UNICODE)
+    compact = compact.replace("_", "")
+    return {
+        "spaced": spaced,
+        "compact": compact,
+        "tokens": [token for token in spaced.split(" ") if token],
+    }
+
+
+def is_subsequence(needle: str, haystack: str) -> bool:
+    index = 0
+    for char in haystack:
+        if index < len(needle) and char == needle[index]:
+            index += 1
+    return index == len(needle)
 
 
 class Handler(BaseHTTPRequestHandler):
