@@ -716,6 +716,7 @@ def enrich_pending_videos(
     remote_path: str,
     force: bool = False,
     force_llm_parse: bool = False,
+    lookup_metadata: bool = True,
     progress: ProgressCallback | None = None,
     cancelled: Callable[[], bool] | None = None,
 ) -> dict[str, int]:
@@ -734,7 +735,8 @@ def enrich_pending_videos(
                     f"元数据待处理 {len(pending)} 个，范围{'全部' if force else '缺失/失败'}，"
                     f"并发 {config.metadata_workers}，"
                     f"LLM_RPM {config.llm_rpm}，"
-                    f"LLM解析{'强制刷新' if force_llm_parse else '使用缓存'}"
+                    f"LLM结果{'获取' if force_llm_parse else '使用缓存'}，"
+                    f"元数据结果{'获取' if lookup_metadata else '跳过'}"
                 ),
             }
         )
@@ -754,6 +756,7 @@ def enrich_pending_videos(
                 video,
                 config,
                 force_llm_parse=force_llm_parse,
+                lookup_metadata=lookup_metadata,
             )
             store.update_video_metadata(int(video["id"]), metadata)
             title = metadata.get("display_title") or metadata.get("parsed_title") or video["name"]
@@ -861,6 +864,7 @@ def run_scan_job(
                 settings["remote_path"],
                 force=force_metadata,
                 force_llm_parse=False,
+                lookup_metadata=True,
                 progress=lambda payload: update_job_from_progress(job_id, payload),
                 cancelled=lambda: job_manager.is_cancel_requested(job_id),
             )
@@ -878,6 +882,7 @@ def run_metadata_job(
     settings: dict[str, str],
     force_metadata: bool,
     force_llm_parse: bool,
+    lookup_metadata: bool,
 ) -> None:
     try:
         result = enrich_pending_videos(
@@ -885,6 +890,7 @@ def run_metadata_job(
             settings["remote_path"],
             force=force_metadata,
             force_llm_parse=force_llm_parse,
+            lookup_metadata=lookup_metadata,
             progress=lambda payload: update_job_from_progress(job_id, payload),
             cancelled=lambda: job_manager.is_cancel_requested(job_id),
         )
@@ -893,6 +899,20 @@ def run_metadata_job(
         job_manager.canceled(job_id, "任务已终止")
     except Exception as exc:
         job_manager.fail(job_id, human_error(exc))
+
+
+def metadata_job_title(
+    force_metadata: bool, force_llm_parse: bool, lookup_metadata: bool
+) -> str:
+    if not force_metadata:
+        return "刷新缺失/错误元数据"
+    if force_llm_parse and lookup_metadata:
+        return "刷新全部元数据"
+    if force_llm_parse:
+        return "刷新全部 LLM 结果"
+    if lookup_metadata:
+        return "刷新全部元数据结果"
+    return "刷新全部元数据"
 
 
 def run_job_safe(job_id: str, target: Callable[..., None], *args: Any) -> None:
@@ -1440,8 +1460,9 @@ class Handler(BaseHTTPRequestHandler):
         else:
             settings = self.state.store.get_settings()
         force_llm_parse = bool(payload.get("force_llm_parse"))
+        lookup_metadata = payload.get("refresh_metadata_lookup", True) is not False
         force_metadata = bool(payload.get("force_metadata")) or force_llm_parse
-        title = "重跑 LLM" if force_llm_parse else ("重抓元数据" if force_metadata else "刷新元数据")
+        title = metadata_job_title(force_metadata, force_llm_parse, lookup_metadata)
         snapshot = job_manager.start("metadata", title)
         job_id = snapshot["job"]["id"]
         thread = threading.Thread(
@@ -1453,6 +1474,7 @@ class Handler(BaseHTTPRequestHandler):
                 dict(settings),
                 force_metadata,
                 force_llm_parse,
+                lookup_metadata,
             ),
             daemon=True,
         )

@@ -135,10 +135,13 @@ def enrich_video_metadata(
     video: dict[str, Any],
     config: MetadataConfig,
     force_llm_parse: bool = False,
+    lookup_metadata: bool = True,
 ) -> dict[str, Any]:
     parsed = None if force_llm_parse else cached_llm_parse(video)
     if parsed is None:
         parsed = parse_with_llm(video, config)
+    if not lookup_metadata:
+        return parsed_metadata_update(video, parsed)
     source_result = search_tmdb(parsed, config) if config.tmdb_api_key else None
     if not source_result:
         source_result = search_wikidata(parsed)
@@ -195,6 +198,42 @@ def enrich_video_metadata(
             }
         )
 
+    if result["media_type"] == "other" and (
+        result.get("season_number") or result.get("episode_number")
+    ):
+        result["media_type"] = "tv"
+    return result
+
+
+def parsed_metadata_update(video: dict[str, Any], parsed: dict[str, Any]) -> dict[str, Any]:
+    raw = video.get("metadata_json") or "{}"
+    try:
+        metadata_json = json.loads(raw) if isinstance(raw, str) else raw
+    except json.JSONDecodeError:
+        metadata_json = {}
+    if not isinstance(metadata_json, dict):
+        metadata_json = {}
+    metadata_json["parsed"] = parsed
+
+    result: dict[str, Any] = {
+        "media_type": parsed.get("media_type") or "other",
+        "parsed_title": parsed.get("title") or "",
+        "parsed_year": parsed.get("year"),
+        "season_number": parsed.get("season"),
+        "episode_number": parsed.get("episode"),
+        "episode_title": parsed.get("episode_title") or "",
+        "metadata_json": json.dumps(metadata_json, ensure_ascii=False),
+        "enriched_at": utc_now(),
+    }
+    if not video.get("metadata_source"):
+        result.update(
+            {
+                "display_title": parsed.get("title") or video.get("name") or "",
+                "chinese_title": parsed.get("chinese_title") or "",
+                "original_title": parsed.get("original_title") or "",
+                "release_year": parsed.get("year"),
+            }
+        )
     if result["media_type"] == "other" and (
         result.get("season_number") or result.get("episode_number")
     ):

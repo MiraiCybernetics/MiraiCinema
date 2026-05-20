@@ -7,8 +7,9 @@ const els = {
   clearCacheBtn: document.querySelector("#clearCacheBtn"),
   scanBtn: document.querySelector("#scanBtn"),
   metadataBtn: document.querySelector("#metadataBtn"),
-  metadataScrapeBtn: document.querySelector("#metadataScrapeBtn"),
-  llmBtn: document.querySelector("#llmBtn"),
+  metadataFullBtn: document.querySelector("#metadataFullBtn"),
+  fullLlmParse: document.querySelector("#fullLlmParse"),
+  fullMetadataLookup: document.querySelector("#fullMetadataLookup"),
   searchInput: document.querySelector("#searchInput"),
   playerSelect: document.querySelector("#playerSelect"),
   videoCount: document.querySelector("#videoCount"),
@@ -138,8 +139,24 @@ function setBusy(button, busy) {
 function setTaskBusy(busy) {
   els.scanBtn.disabled = busy;
   els.metadataBtn.disabled = busy;
-  els.metadataScrapeBtn.disabled = busy;
-  els.llmBtn.disabled = busy;
+  els.fullLlmParse.disabled = busy;
+  els.fullMetadataLookup.disabled = busy;
+  updateFullMetadataButton(busy);
+}
+
+function updateFullMetadataButton(forceDisabled = false) {
+  const useLlm = els.fullLlmParse.checked;
+  const useMetadata = els.fullMetadataLookup.checked;
+  els.metadataFullBtn.disabled = forceDisabled || (!useLlm && !useMetadata);
+  if (useLlm && useMetadata) {
+    els.metadataFullBtn.textContent = "刷新全部元数据";
+  } else if (useLlm) {
+    els.metadataFullBtn.textContent = "刷新全部 LLM";
+  } else if (useMetadata) {
+    els.metadataFullBtn.textContent = "刷新全部元数据结果";
+  } else {
+    els.metadataFullBtn.textContent = "选择刷新内容";
+  }
 }
 
 function renderJob(snapshot) {
@@ -651,14 +668,14 @@ function scanMessage(result) {
   return `扫描完成，已索引 ${result.count} 个视频${duplicateText}${metadataText}${failedText}`;
 }
 
-async function refreshMetadata(force = false) {
+async function runMetadataRefresh(payload, message) {
   setTaskBusy(true);
-  showMessage(force ? "已提交重抓全部元数据任务，将复用 LLM 缓存" : "已提交抓取缺失元数据任务");
+  showMessage(message);
   try {
     await persistSettings();
     const snapshot = await api("/api/metadata/refresh", {
       method: "POST",
-      body: JSON.stringify({ ...formSettings(), force_metadata: force }),
+      body: JSON.stringify({ ...formSettings(), ...payload }),
     });
     renderJob(snapshot);
     await pollJobUntilDone();
@@ -668,25 +685,36 @@ async function refreshMetadata(force = false) {
   }
 }
 
-async function refreshLlmParse() {
-  setTaskBusy(true);
-  showMessage("已提交重跑 LLM 解析任务");
-  try {
-    await persistSettings();
-    const snapshot = await api("/api/metadata/refresh", {
-      method: "POST",
-      body: JSON.stringify({
-        ...formSettings(),
-        force_metadata: true,
-        force_llm_parse: true,
-      }),
-    });
-    renderJob(snapshot);
-    await pollJobUntilDone();
-  } catch (error) {
-    showMessage(error.message, true);
-    setTaskBusy(false);
+async function refreshMissingMetadata() {
+  await runMetadataRefresh(
+    {
+      force_metadata: false,
+      force_llm_parse: false,
+      refresh_metadata_lookup: true,
+    },
+    "已提交刷新缺失/错误元数据任务"
+  );
+}
+
+async function refreshAllMetadata() {
+  const useLlm = els.fullLlmParse.checked;
+  const useMetadata = els.fullMetadataLookup.checked;
+  if (!useLlm && !useMetadata) {
+    showMessage("请至少启用一个刷新选项", true);
+    return;
   }
+  await runMetadataRefresh(
+    {
+      force_metadata: true,
+      force_llm_parse: useLlm,
+      refresh_metadata_lookup: useMetadata,
+    },
+    useLlm && useMetadata
+      ? "已提交刷新全部元数据任务"
+      : useLlm
+        ? "已提交刷新全部 LLM 结果任务"
+        : "已提交刷新全部元数据结果任务"
+  );
 }
 
 async function loadVideos() {
@@ -800,13 +828,15 @@ els.searchInput.addEventListener("input", () => {
 els.saveBtn.addEventListener("click", saveSettings);
 els.clearCacheBtn.addEventListener("click", clearVfsCache);
 els.scanBtn.addEventListener("click", scanVideos);
-els.metadataBtn.addEventListener("click", () => refreshMetadata(false));
-els.metadataScrapeBtn.addEventListener("click", () => refreshMetadata(true));
-els.llmBtn.addEventListener("click", refreshLlmParse);
+els.metadataBtn.addEventListener("click", refreshMissingMetadata);
+els.metadataFullBtn.addEventListener("click", refreshAllMetadata);
+els.fullLlmParse.addEventListener("change", () => updateFullMetadataButton());
+els.fullMetadataLookup.addEventListener("change", () => updateFullMetadataButton());
 els.startServeBtn.addEventListener("click", startServe);
 els.stopServeBtn.addEventListener("click", stopServe);
 els.cancelJobBtn.addEventListener("click", cancelJob);
 els.themeBtn.addEventListener("click", toggleTheme);
 
 applyTheme(localStorage.getItem("cloudcinema-theme") || "light");
+updateFullMetadataButton();
 loadInitial().catch((error) => showMessage(error.message, true));

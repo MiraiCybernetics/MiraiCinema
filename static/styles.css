@@ -217,9 +217,27 @@ label select {
 
 .toolbar {
   display: grid;
-  grid-template-columns: minmax(200px, 1fr) minmax(170px, 240px) auto auto auto;
+  grid-template-columns: minmax(200px, 1fr) minmax(170px, 240px) auto auto minmax(250px, auto);
   gap: 12px;
   align-items: center;
+}
+
+.metadata-runner {
+  display: grid;
+  grid-template-columns: minmax(190px, auto) auto;
+  gap: 10px;
+  align-items: center;
+}
+
+.metadata-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.metadata-options .check-row {
+  margin: 0;
+  white-space: nowrap;
 }
 
 .stats {
@@ -538,6 +556,10 @@ label select {
   }
 
   .toolbar {
+    grid-template-columns: 1fr;
+  }
+
+  .metadata-runner {
     grid-template-columns: 1fr;
   }
 
