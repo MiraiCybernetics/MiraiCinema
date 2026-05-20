@@ -1,0 +1,559 @@
+const els = {
+  statusText: document.querySelector("#statusText"),
+  startServeBtn: document.querySelector("#startServeBtn"),
+  stopServeBtn: document.querySelector("#stopServeBtn"),
+  saveBtn: document.querySelector("#saveBtn"),
+  scanBtn: document.querySelector("#scanBtn"),
+  metadataBtn: document.querySelector("#metadataBtn"),
+  searchInput: document.querySelector("#searchInput"),
+  playerSelect: document.querySelector("#playerSelect"),
+  videoCount: document.querySelector("#videoCount"),
+  serveState: document.querySelector("#serveState"),
+  message: document.querySelector("#message"),
+  videoList: document.querySelector("#videoList"),
+  rclonePath: document.querySelector("#rclonePath"),
+  configPath: document.querySelector("#configPath"),
+  remotePath: document.querySelector("#remotePath"),
+  sharedWithMe: document.querySelector("#sharedWithMe"),
+  metadataEnabled: document.querySelector("#metadataEnabled"),
+  serveHost: document.querySelector("#serveHost"),
+  servePort: document.querySelector("#servePort"),
+  vfsCacheMaxSize: document.querySelector("#vfsCacheMaxSize"),
+  vfsCacheMaxAge: document.querySelector("#vfsCacheMaxAge"),
+  bufferSize: document.querySelector("#bufferSize"),
+  vfsReadChunkSize: document.querySelector("#vfsReadChunkSize"),
+  playerPath: document.querySelector("#playerPath"),
+};
+
+let state = {
+  settings: {},
+  players: [],
+  videos: [],
+  total: 0,
+};
+
+async function api(path, options = {}) {
+  const response = await fetch(path, {
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...(options.headers || {}),
+    },
+  });
+  const payload = await response.json();
+  if (!response.ok) {
+    throw new Error(payload.error || "请求失败");
+  }
+  return payload;
+}
+
+function formSettings() {
+  return {
+    rclone_path: els.rclonePath.value.trim(),
+    config_path: els.configPath.value.trim(),
+    remote_path: els.remotePath.value.trim(),
+    serve_host: els.serveHost.value.trim(),
+    serve_port: els.servePort.value.trim(),
+    drive_shared_with_me: els.sharedWithMe.checked ? "1" : "0",
+    metadata_enabled: els.metadataEnabled.checked ? "1" : "0",
+    vfs_cache_mode: "full",
+    vfs_cache_max_size: els.vfsCacheMaxSize.value.trim(),
+    vfs_cache_max_age: els.vfsCacheMaxAge.value.trim(),
+    buffer_size: els.bufferSize.value.trim(),
+    vfs_read_chunk_size: els.vfsReadChunkSize.value.trim(),
+    player_id: els.playerSelect.value || "browser",
+    player_path: els.playerPath.value.trim(),
+  };
+}
+
+function fillSettings(settings) {
+  els.rclonePath.value = settings.rclone_path || "rclone";
+  els.configPath.value = settings.config_path || "";
+  els.remotePath.value = settings.remote_path || "";
+  els.serveHost.value = settings.serve_host || "127.0.0.1";
+  els.servePort.value = settings.serve_port || "8787";
+  els.sharedWithMe.checked = settings.drive_shared_with_me === "1";
+  els.metadataEnabled.checked = settings.metadata_enabled !== "0";
+  els.vfsCacheMaxSize.value = settings.vfs_cache_max_size || "20G";
+  els.vfsCacheMaxAge.value = settings.vfs_cache_max_age || "24h";
+  els.bufferSize.value = settings.buffer_size || "64M";
+  els.vfsReadChunkSize.value = settings.vfs_read_chunk_size || "64M";
+  els.playerPath.value = settings.player_path || "";
+}
+
+function renderPlayers(players, selected) {
+  els.playerSelect.innerHTML = "";
+  for (const player of players) {
+    const option = document.createElement("option");
+    option.value = player.id;
+    option.textContent = player.available
+      ? player.name
+      : `${player.name}（未检测到）`;
+    option.disabled = !player.available && player.id !== "custom";
+    els.playerSelect.appendChild(option);
+  }
+  els.playerSelect.value = selected || "browser";
+  if (!els.playerSelect.value) {
+    els.playerSelect.value = "browser";
+  }
+}
+
+function showMessage(text, isError = false) {
+  els.message.textContent = text;
+  els.message.classList.toggle("hidden", !text);
+  els.message.classList.toggle("error", isError);
+}
+
+function setBusy(button, busy) {
+  button.disabled = busy;
+}
+
+function formatBytes(value) {
+  const bytes = Number(value || 0);
+  if (!bytes) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let size = bytes;
+  let index = 0;
+  while (size >= 1024 && index < units.length - 1) {
+    size /= 1024;
+    index += 1;
+  }
+  return `${size.toFixed(size >= 10 || index === 0 ? 0 : 1)} ${units[index]}`;
+}
+
+function formatDate(value) {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return date.toLocaleString();
+}
+
+function castList(video) {
+  try {
+    const cast = JSON.parse(video.cast_json || "[]");
+    return Array.isArray(cast) ? cast.filter(Boolean).slice(0, 6).join("、") : "";
+  } catch {
+    return "";
+  }
+}
+
+function titleFor(video) {
+  return (
+    video.chinese_title ||
+    video.display_title ||
+    video.parsed_title ||
+    video.original_title ||
+    video.name
+  );
+}
+
+function yearFor(video) {
+  return video.release_year || video.parsed_year || "";
+}
+
+function seasonFor(video) {
+  return Number(video.season_number || 1);
+}
+
+function episodeFor(video) {
+  return Number(video.episode_number || 0);
+}
+
+function renderVideos() {
+  els.videoCount.textContent = `${state.total} 个视频`;
+  els.videoList.innerHTML = "";
+
+  if (!state.videos.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = "没有视频索引";
+    els.videoList.appendChild(empty);
+    return;
+  }
+
+  const movies = [];
+  const series = new Map();
+  const others = [];
+
+  for (const video of state.videos) {
+    const isEpisode =
+      video.media_type === "tv" || video.season_number || video.episode_number;
+    if (isEpisode) {
+      const key = `${titleFor(video)}|${yearFor(video)}`;
+      if (!series.has(key)) {
+        series.set(key, []);
+      }
+      series.get(key).push(video);
+    } else if (video.media_type === "movie" || video.metadata_status === "done") {
+      movies.push(video);
+    } else {
+      others.push(video);
+    }
+  }
+
+  if (movies.length) {
+    addSection("电影", movies.map(renderMovieCard));
+  }
+  if (series.size) {
+    const nodes = [];
+    for (const episodes of series.values()) {
+      nodes.push(renderSeriesGroup(episodes));
+    }
+    addSection("剧集", nodes);
+  }
+  if (others.length) {
+    addSection("其他", others.map(renderMovieCard));
+  }
+}
+
+function addSection(title, nodes) {
+  const section = document.createElement("section");
+  section.className = "video-section";
+  const heading = document.createElement("h2");
+  heading.textContent = title;
+  section.appendChild(heading);
+  const list = document.createElement("div");
+  list.className = "video-list-inner";
+  for (const node of nodes) {
+    list.appendChild(node);
+  }
+  section.appendChild(list);
+  els.videoList.appendChild(section);
+}
+
+function renderMovieCard(video) {
+  const card = document.createElement("article");
+  card.className = "video-card";
+
+  if (video.poster_url) {
+    const poster = document.createElement("img");
+    poster.className = "poster";
+    poster.src = video.poster_url;
+    poster.alt = "";
+    poster.loading = "lazy";
+    card.appendChild(poster);
+  } else {
+    const poster = document.createElement("div");
+    poster.className = "poster poster-empty";
+    poster.textContent = "CloudCinema";
+    card.appendChild(poster);
+  }
+
+  card.appendChild(renderVideoInfo(video));
+  card.appendChild(renderVideoActions(video.id));
+  return card;
+}
+
+function renderVideoInfo(video) {
+  const info = document.createElement("div");
+  info.className = "video-info";
+
+  const title = document.createElement("div");
+  title.className = "video-title";
+  const year = yearFor(video);
+  title.textContent = year ? `${titleFor(video)} (${year})` : titleFor(video);
+
+  const meta = document.createElement("div");
+  meta.className = "video-meta";
+  const parts = [
+    formatBytes(video.size),
+    formatDate(video.mod_time),
+    video.metadata_source ? `来源：${video.metadata_source}` : "",
+    video.metadata_status && video.metadata_status !== "done"
+      ? `状态：${video.metadata_status}`
+      : "",
+  ].filter(Boolean);
+  meta.textContent = parts.join(" · ");
+
+  const cast = castList(video);
+  if (cast) {
+    const castNode = document.createElement("div");
+    castNode.className = "video-cast";
+    castNode.textContent = cast;
+    info.append(title, meta, castNode);
+  } else {
+    info.append(title, meta);
+  }
+
+  if (video.overview) {
+    const overview = document.createElement("div");
+    overview.className = "video-overview";
+    overview.textContent = video.overview;
+    info.appendChild(overview);
+  }
+
+  const path = document.createElement("div");
+  path.className = "video-path";
+  path.textContent = video.rel_path;
+  info.appendChild(path);
+  return info;
+}
+
+function renderVideoActions(id) {
+  const actions = document.createElement("div");
+  actions.className = "video-actions";
+
+  const play = document.createElement("button");
+  play.type = "button";
+  play.textContent = "播放";
+  play.addEventListener("click", () => playVideo(id));
+
+  const copy = document.createElement("button");
+  copy.type = "button";
+  copy.className = "secondary";
+  copy.textContent = "复制 URL";
+  copy.addEventListener("click", () => copyUrl(id));
+
+  actions.append(play, copy);
+  return actions;
+}
+
+function renderSeriesGroup(episodes) {
+  const sorted = [...episodes].sort((a, b) => {
+    return seasonFor(a) - seasonFor(b) || episodeFor(a) - episodeFor(b);
+  });
+  const first = sorted[0];
+  const group = document.createElement("article");
+  group.className = "series-group";
+
+  const header = document.createElement("div");
+  header.className = "series-header";
+  if (first.poster_url) {
+    const poster = document.createElement("img");
+    poster.className = "series-poster";
+    poster.src = first.poster_url;
+    poster.alt = "";
+    poster.loading = "lazy";
+    header.appendChild(poster);
+  }
+  const titleWrap = document.createElement("div");
+  const title = document.createElement("h3");
+  const year = yearFor(first);
+  title.textContent = year ? `${titleFor(first)} (${year})` : titleFor(first);
+  const meta = document.createElement("div");
+  meta.className = "video-meta";
+  meta.textContent = `${sorted.length} 集${first.metadata_source ? ` · 来源：${first.metadata_source}` : ""}`;
+  titleWrap.append(title, meta);
+  header.appendChild(titleWrap);
+  group.appendChild(header);
+
+  const bySeason = new Map();
+  for (const video of sorted) {
+    const season = seasonFor(video);
+    if (!bySeason.has(season)) {
+      bySeason.set(season, []);
+    }
+    bySeason.get(season).push(video);
+  }
+
+  for (const [season, seasonEpisodes] of bySeason) {
+    const seasonBlock = document.createElement("div");
+    seasonBlock.className = "season-block";
+    const seasonTitle = document.createElement("h4");
+    seasonTitle.textContent = `Season ${String(season).padStart(2, "0")}`;
+    seasonBlock.appendChild(seasonTitle);
+
+    for (const video of seasonEpisodes) {
+      const row = document.createElement("div");
+      row.className = "episode-row";
+      const label = document.createElement("div");
+      label.className = "episode-label";
+      const episode = episodeFor(video);
+      const episodeText = episode ? `E${String(episode).padStart(2, "0")}` : "Episode";
+      label.textContent = `${episodeText} ${video.episode_title || video.name}`;
+      const meta = document.createElement("div");
+      meta.className = "episode-meta";
+      meta.textContent = `${formatBytes(video.size)} · ${video.rel_path}`;
+      const actions = renderVideoActions(video.id);
+      row.append(label, meta, actions);
+      seasonBlock.appendChild(row);
+    }
+    group.appendChild(seasonBlock);
+  }
+
+  return group;
+}
+
+function renderServe(status) {
+  const running = Boolean(status.running);
+  els.serveState.textContent = running ? `服务运行中：${status.base_url}` : "服务未启动";
+  els.serveState.classList.toggle("is-running", running);
+  els.serveState.classList.toggle("is-stopped", !running);
+  els.statusText.textContent = running
+    ? `rclone HTTP ${status.base_url}`
+    : "本地 rclone 流式播放";
+}
+
+async function loadInitial() {
+  const payload = await api("/api/settings");
+  state.settings = payload.settings;
+  state.players = payload.players;
+  fillSettings(state.settings);
+  renderPlayers(state.players, state.settings.player_id);
+  await refreshServe();
+  await loadVideos();
+}
+
+async function refreshServe() {
+  const status = await api("/api/serve/status");
+  renderServe(status);
+}
+
+async function saveSettings() {
+  setBusy(els.saveBtn, true);
+  try {
+    await persistSettings();
+    showMessage("设置已保存");
+  } catch (error) {
+    showMessage(error.message, true);
+  } finally {
+    setBusy(els.saveBtn, false);
+  }
+}
+
+async function persistSettings() {
+  const payload = await api("/api/settings", {
+    method: "POST",
+    body: JSON.stringify(formSettings()),
+  });
+  state.settings = payload.settings;
+  state.players = payload.players;
+  renderPlayers(state.players, state.settings.player_id);
+  renderServe(payload.serve);
+  return payload;
+}
+
+async function scanVideos() {
+  setBusy(els.scanBtn, true);
+  showMessage("正在扫描视频并提取元数据，文件较多时会需要一些时间");
+  try {
+    const result = await api("/api/scan", {
+      method: "POST",
+      body: JSON.stringify(formSettings()),
+    });
+    await loadVideos();
+    showMessage(scanMessage(result));
+  } catch (error) {
+    showMessage(error.message, true);
+  } finally {
+    setBusy(els.scanBtn, false);
+  }
+}
+
+function scanMessage(result) {
+  const duplicateText = result.duplicates ? `，跳过重复 ${result.duplicates} 个` : "";
+  const metadataText = result.metadata_total
+    ? `，处理元数据 ${result.metadata_done}/${result.metadata_total} 个`
+    : "";
+  const failedText = result.metadata_failed ? `，失败 ${result.metadata_failed} 个` : "";
+  return `扫描完成，已索引 ${result.count} 个视频${duplicateText}${metadataText}${failedText}`;
+}
+
+async function refreshMetadata(force = false) {
+  setBusy(els.metadataBtn, true);
+  showMessage(force ? "正在重新抓取全部元数据" : "正在抓取缺失元数据");
+  try {
+    await persistSettings();
+    const result = await api("/api/metadata/refresh", {
+      method: "POST",
+      body: JSON.stringify({ ...formSettings(), force_metadata: force }),
+    });
+    await loadVideos();
+    const failedText = result.metadata_failed ? `，失败 ${result.metadata_failed} 个` : "";
+    showMessage(`元数据完成 ${result.metadata_done}/${result.metadata_total} 个${failedText}`);
+  } catch (error) {
+    showMessage(error.message, true);
+  } finally {
+    setBusy(els.metadataBtn, false);
+  }
+}
+
+async function loadVideos() {
+  const query = encodeURIComponent(els.searchInput.value.trim());
+  const payload = await api(`/api/videos?q=${query}&limit=1000`);
+  state.videos = payload.items;
+  state.total = payload.total;
+  renderVideos();
+}
+
+async function startServe() {
+  setBusy(els.startServeBtn, true);
+  try {
+    await persistSettings();
+    const status = await api("/api/serve/start", { method: "POST", body: "{}" });
+    renderServe(status);
+    showMessage("服务已启动");
+  } catch (error) {
+    showMessage(error.message, true);
+  } finally {
+    setBusy(els.startServeBtn, false);
+  }
+}
+
+async function stopServe() {
+  setBusy(els.stopServeBtn, true);
+  try {
+    const status = await api("/api/serve/stop", { method: "POST", body: "{}" });
+    renderServe(status);
+    showMessage("服务已停止");
+  } catch (error) {
+    showMessage(error.message, true);
+  } finally {
+    setBusy(els.stopServeBtn, false);
+  }
+}
+
+async function playVideo(id) {
+  try {
+    await api("/api/settings", {
+      method: "POST",
+      body: JSON.stringify(formSettings()),
+    });
+    const payload = await api("/api/play", {
+      method: "POST",
+      body: JSON.stringify({
+        id,
+        player_id: els.playerSelect.value || "browser",
+      }),
+    });
+    showMessage(`已发送到播放器：${payload.url}`);
+    await refreshServe();
+  } catch (error) {
+    showMessage(error.message, true);
+  }
+}
+
+async function copyUrl(id) {
+  try {
+    await api("/api/settings", {
+      method: "POST",
+      body: JSON.stringify(formSettings()),
+    });
+    const payload = await api(`/api/video-url?id=${id}`);
+    await navigator.clipboard.writeText(payload.url);
+    showMessage("URL 已复制");
+    await refreshServe();
+  } catch (error) {
+    showMessage(error.message, true);
+  }
+}
+
+let searchTimer = 0;
+els.searchInput.addEventListener("input", () => {
+  clearTimeout(searchTimer);
+  searchTimer = window.setTimeout(() => {
+    loadVideos().catch((error) => showMessage(error.message, true));
+  }, 180);
+});
+
+els.saveBtn.addEventListener("click", saveSettings);
+els.scanBtn.addEventListener("click", scanVideos);
+els.metadataBtn.addEventListener("click", () => refreshMetadata(false));
+els.metadataBtn.addEventListener("contextmenu", (event) => {
+  event.preventDefault();
+  refreshMetadata(true);
+});
+els.startServeBtn.addEventListener("click", startServe);
+els.stopServeBtn.addEventListener("click", stopServe);
+
+loadInitial().catch((error) => showMessage(error.message, true));

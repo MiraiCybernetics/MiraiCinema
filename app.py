@@ -1,0 +1,977 @@
+from __future__ import annotations
+
+import argparse
+import json
+import mimetypes
+import os
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import webbrowser
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Iterator
+from urllib.parse import parse_qs, quote, unquote, urlparse
+
+from metadata import enrich_video_metadata, load_metadata_config
+
+
+APP_ROOT = Path(__file__).resolve().parent
+STATIC_ROOT = APP_ROOT / "static"
+DATA_ROOT = APP_ROOT / "data"
+DB_PATH = DATA_ROOT / "cloudcinema.db"
+
+VIDEO_EXTENSIONS = {
+    ".3g2",
+    ".3gp",
+    ".avi",
+    ".flv",
+    ".m2ts",
+    ".m4v",
+    ".mkv",
+    ".mov",
+    ".mp4",
+    ".mpeg",
+    ".mpg",
+    ".mts",
+    ".ogm",
+    ".ogv",
+    ".rmvb",
+    ".ts",
+    ".vob",
+    ".webm",
+    ".wmv",
+}
+
+DEFAULT_SETTINGS = {
+    "rclone_path": "rclone",
+    "config_path": "",
+    "remote_path": "",
+    "serve_host": "127.0.0.1",
+    "serve_port": "8787",
+    "drive_shared_with_me": "0",
+    "vfs_cache_mode": "full",
+    "vfs_cache_max_size": "20G",
+    "vfs_cache_max_age": "24h",
+    "buffer_size": "64M",
+    "vfs_read_chunk_size": "64M",
+    "player_id": "browser",
+    "player_path": "",
+    "metadata_enabled": "1",
+}
+
+serve_lock = threading.Lock()
+serve_process: subprocess.Popen[bytes] | None = None
+serve_log_handle: Any = None
+
+
+@dataclass
+class AppState:
+    store: "Store"
+
+
+class AppError(Exception):
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.status = status
+
+
+class Store:
+    def __init__(self, db_path: Path):
+        self.db_path = db_path
+        self.lock = threading.RLock()
+        DATA_ROOT.mkdir(parents=True, exist_ok=True)
+        self._init_db()
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def _init_db(self) -> None:
+        with self.lock, self._connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS videos (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    remote_path TEXT NOT NULL,
+                    rel_path TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    size INTEGER NOT NULL,
+                    mime_type TEXT NOT NULL,
+                    mod_time TEXT NOT NULL,
+                    scanned_at TEXT NOT NULL,
+                    UNIQUE(remote_path, rel_path)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_videos_remote_name
+                ON videos(remote_path, name)
+                """
+            )
+            self._ensure_video_columns(conn)
+            for key, value in DEFAULT_SETTINGS.items():
+                conn.execute(
+                    "INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)",
+                    (key, value),
+                )
+
+    def _ensure_video_columns(self, conn: sqlite3.Connection) -> None:
+        existing = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(videos)").fetchall()
+        }
+        columns = {
+            "media_type": "TEXT NOT NULL DEFAULT ''",
+            "parsed_title": "TEXT NOT NULL DEFAULT ''",
+            "parsed_year": "INTEGER",
+            "season_number": "INTEGER",
+            "episode_number": "INTEGER",
+            "episode_title": "TEXT NOT NULL DEFAULT ''",
+            "display_title": "TEXT NOT NULL DEFAULT ''",
+            "chinese_title": "TEXT NOT NULL DEFAULT ''",
+            "original_title": "TEXT NOT NULL DEFAULT ''",
+            "release_year": "INTEGER",
+            "poster_url": "TEXT NOT NULL DEFAULT ''",
+            "overview": "TEXT NOT NULL DEFAULT ''",
+            "cast_json": "TEXT NOT NULL DEFAULT '[]'",
+            "metadata_source": "TEXT NOT NULL DEFAULT ''",
+            "metadata_id": "TEXT NOT NULL DEFAULT ''",
+            "metadata_status": "TEXT NOT NULL DEFAULT 'pending'",
+            "metadata_error": "TEXT NOT NULL DEFAULT ''",
+            "metadata_json": "TEXT NOT NULL DEFAULT '{}'",
+            "enriched_at": "TEXT NOT NULL DEFAULT ''",
+        }
+        for name, declaration in columns.items():
+            if name not in existing:
+                conn.execute(f"ALTER TABLE videos ADD COLUMN {name} {declaration}")
+
+    def get_settings(self) -> dict[str, str]:
+        with self.lock, self._connect() as conn:
+            rows = conn.execute("SELECT key, value FROM settings").fetchall()
+        settings = DEFAULT_SETTINGS.copy()
+        settings.update({row["key"]: row["value"] for row in rows})
+        return settings
+
+    def update_settings(self, values: dict[str, Any]) -> dict[str, str]:
+        clean: dict[str, str] = {}
+        for key in DEFAULT_SETTINGS:
+            if key in values:
+                value = values[key]
+                clean[key] = "" if value is None else str(value).strip()
+        with self.lock, self._connect() as conn:
+            for key, value in clean.items():
+                conn.execute(
+                    """
+                    INSERT INTO settings(key, value) VALUES(?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    (key, value),
+                )
+        return self.get_settings()
+
+    def replace_videos(self, remote_path: str, videos: list[dict[str, Any]]) -> dict[str, int]:
+        scanned_at = datetime.now(timezone.utc).isoformat()
+        unique_videos: dict[str, dict[str, Any]] = {}
+        duplicate_count = 0
+        for item in videos:
+            rel_path = str(item["rel_path"])
+            if rel_path in unique_videos:
+                duplicate_count += 1
+                continue
+            unique_videos[rel_path] = item
+
+        with self.lock, self._connect() as conn:
+            rel_paths = list(unique_videos)
+            if rel_paths:
+                placeholders = ",".join("?" for _ in rel_paths)
+                conn.execute(
+                    f"""
+                    DELETE FROM videos
+                    WHERE remote_path = ? AND rel_path NOT IN ({placeholders})
+                    """,
+                    [remote_path, *rel_paths],
+                )
+            else:
+                conn.execute("DELETE FROM videos WHERE remote_path = ?", (remote_path,))
+            conn.executemany(
+                """
+                INSERT INTO videos(
+                    remote_path, rel_path, name, size, mime_type, mod_time, scanned_at
+                )
+                VALUES(?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(remote_path, rel_path) DO UPDATE SET
+                    name = excluded.name,
+                    size = excluded.size,
+                    mime_type = excluded.mime_type,
+                    mod_time = excluded.mod_time,
+                    scanned_at = excluded.scanned_at
+                """,
+                [
+                    (
+                        remote_path,
+                        item["rel_path"],
+                        item["name"],
+                        int(item.get("size") or 0),
+                        item.get("mime_type") or "",
+                        item.get("mod_time") or "",
+                        scanned_at,
+                    )
+                    for item in unique_videos.values()
+                ],
+            )
+        return {"count": len(unique_videos), "duplicates": duplicate_count}
+
+    def list_videos(
+        self,
+        remote_path: str,
+        query: str = "",
+        limit: int = 500,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        where = "remote_path = ?"
+        params: list[Any] = [remote_path]
+        if query:
+            where += """
+                AND (
+                    name LIKE ? OR rel_path LIKE ? OR display_title LIKE ?
+                    OR chinese_title LIKE ? OR original_title LIKE ?
+                    OR parsed_title LIKE ?
+                )
+            """
+            like = f"%{query}%"
+            params.extend([like, like, like, like, like, like])
+        limit = max(1, min(limit, 2000))
+        offset = max(0, offset)
+
+        with self.lock, self._connect() as conn:
+            total = conn.execute(
+                f"SELECT COUNT(*) AS count FROM videos WHERE {where}",
+                params,
+            ).fetchone()["count"]
+            rows = conn.execute(
+                f"""
+                SELECT id, remote_path, rel_path, name, size, mime_type, mod_time,
+                       scanned_at, media_type, parsed_title, parsed_year,
+                       season_number, episode_number, episode_title,
+                       display_title, chinese_title, original_title, release_year,
+                       poster_url, overview, cast_json, metadata_source, metadata_id,
+                       metadata_status, metadata_error, enriched_at
+                FROM videos
+                WHERE {where}
+                ORDER BY
+                    COALESCE(NULLIF(display_title, ''), NULLIF(parsed_title, ''), name)
+                    COLLATE NOCASE,
+                    COALESCE(season_number, 0),
+                    COALESCE(episode_number, 0),
+                    name COLLATE NOCASE
+                LIMIT ? OFFSET ?
+                """,
+                [*params, limit, offset],
+            ).fetchall()
+        return {"total": total, "items": [dict(row) for row in rows]}
+
+    def get_video(self, video_id: int) -> dict[str, Any] | None:
+        with self.lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT id, remote_path, rel_path, name, size, mime_type, mod_time,
+                       scanned_at, media_type, parsed_title, parsed_year,
+                       season_number, episode_number, episode_title,
+                       display_title, chinese_title, original_title, release_year,
+                       poster_url, overview, cast_json, metadata_source, metadata_id,
+                       metadata_status, metadata_error, metadata_json, enriched_at
+                FROM videos
+                WHERE id = ?
+                """,
+                (video_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def videos_needing_metadata(
+        self, remote_path: str, force: bool = False
+    ) -> list[dict[str, Any]]:
+        where = "remote_path = ?"
+        params: list[Any] = [remote_path]
+        if not force:
+            where += """
+                AND (
+                    metadata_status IS NULL OR metadata_status = ''
+                    OR metadata_status IN ('pending', 'error')
+                )
+            """
+        with self.lock, self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT id, remote_path, rel_path, name, size, mime_type, mod_time,
+                       scanned_at, metadata_status
+                FROM videos
+                WHERE {where}
+                ORDER BY name COLLATE NOCASE
+                """,
+                params,
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def update_video_metadata(self, video_id: int, metadata: dict[str, Any]) -> None:
+        allowed = {
+            "media_type",
+            "parsed_title",
+            "parsed_year",
+            "season_number",
+            "episode_number",
+            "episode_title",
+            "display_title",
+            "chinese_title",
+            "original_title",
+            "release_year",
+            "poster_url",
+            "overview",
+            "cast_json",
+            "metadata_source",
+            "metadata_id",
+            "metadata_status",
+            "metadata_error",
+            "metadata_json",
+            "enriched_at",
+        }
+        values = {key: metadata.get(key) for key in allowed if key in metadata}
+        if not values:
+            return
+        assignments = ", ".join(f"{key} = ?" for key in values)
+        with self.lock, self._connect() as conn:
+            conn.execute(
+                f"UPDATE videos SET {assignments} WHERE id = ?",
+                [*values.values(), video_id],
+            )
+
+
+def validate_settings(settings: dict[str, str], need_remote: bool = True) -> None:
+    if not settings["rclone_path"]:
+        raise AppError("请设置 rclone 可执行文件路径。")
+    resolved = resolve_executable(settings["rclone_path"])
+    if not resolved:
+        raise AppError("找不到 rclone，请检查 rclone 路径。")
+    if not settings["config_path"]:
+        raise AppError("请设置 rclone.conf 路径。")
+    config_path = resolve_config_path(settings["config_path"])
+    if not config_path.exists():
+        raise AppError(f"rclone.conf 不存在：{config_path}")
+    if not config_path.is_file():
+        raise AppError(f"rclone 配置路径必须是文件：{config_path}")
+    if need_remote and not settings["remote_path"]:
+        raise AppError("请设置 rclone remote 路径，例如 gdrive:Movies。")
+
+
+def resolve_executable(value: str) -> str | None:
+    value = clean_path(value)
+    if not value:
+        return None
+    path = Path(value).expanduser()
+    if path.exists():
+        return str(path)
+    found = shutil.which(value)
+    return found
+
+
+def clean_path(value: str) -> str:
+    return value.strip().strip('"')
+
+
+def resolve_config_path(value: str) -> Path:
+    path = Path(clean_path(value)).expanduser()
+    if path.is_dir():
+        return path / "rclone.conf"
+    return path
+
+
+def rclone_base_cmd(settings: dict[str, str]) -> list[str]:
+    exe = resolve_executable(settings["rclone_path"])
+    if not exe:
+        raise AppError("找不到 rclone，请检查 rclone 路径。")
+    return [exe, "--config", str(resolve_config_path(settings["config_path"]))]
+
+
+def scan_videos(settings: dict[str, str]) -> list[dict[str, Any]]:
+    validate_settings(settings)
+    cmd = [
+        *rclone_base_cmd(settings),
+        "lsjson",
+        settings["remote_path"],
+        "--recursive",
+        "--files-only",
+    ]
+    if settings.get("drive_shared_with_me") == "1":
+        cmd.append("--drive-shared-with-me")
+
+    completed = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout).strip()
+        raise AppError(f"rclone 扫描失败：{detail or '未知错误'}", 500)
+
+    try:
+        items = json.loads(completed.stdout or "[]")
+    except json.JSONDecodeError as exc:
+        raise AppError(f"rclone 返回的 JSON 无法解析：{exc}", 500) from exc
+
+    videos: list[dict[str, Any]] = []
+    for item in items:
+        rel_path = str(item.get("Path") or item.get("Name") or "")
+        name = str(item.get("Name") or Path(rel_path).name)
+        if Path(name).suffix.lower() not in VIDEO_EXTENSIONS:
+            continue
+        mime_type = item.get("MimeType") or mimetypes.guess_type(name)[0] or ""
+        videos.append(
+            {
+                "rel_path": rel_path.replace("\\", "/"),
+                "name": name,
+                "size": int(item.get("Size") or 0),
+                "mime_type": mime_type,
+                "mod_time": str(item.get("ModTime") or ""),
+            }
+        )
+    return videos
+
+
+def enrich_pending_videos(store: Store, remote_path: str, force: bool = False) -> dict[str, int]:
+    config = load_metadata_config(APP_ROOT)
+    pending = store.videos_needing_metadata(remote_path, force=force)
+    summary = {"metadata_total": len(pending), "metadata_done": 0, "metadata_failed": 0}
+    for video in pending:
+        try:
+            metadata = enrich_video_metadata(video, config)
+            store.update_video_metadata(int(video["id"]), metadata)
+            summary["metadata_done"] += 1
+        except Exception as exc:
+            store.update_video_metadata(
+                int(video["id"]),
+                {
+                    "metadata_status": "error",
+                    "metadata_error": str(exc),
+                    "enriched_at": datetime.now(timezone.utc).isoformat(),
+                },
+            )
+            summary["metadata_failed"] += 1
+    return summary
+
+
+def process_alive(proc: subprocess.Popen[bytes] | None) -> bool:
+    return proc is not None and proc.poll() is None
+
+
+def wait_for_tcp(host: str, port: int, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.25)
+            try:
+                sock.connect((host, port))
+                return True
+            except OSError:
+                time.sleep(0.1)
+    return False
+
+
+def tcp_open(host: str, port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.25)
+        try:
+            sock.connect((host, port))
+            return True
+        except OSError:
+            return False
+
+
+def start_rclone_serve(settings: dict[str, str]) -> dict[str, Any]:
+    global serve_log_handle
+    global serve_process
+
+    validate_settings(settings)
+    host = settings["serve_host"] or "127.0.0.1"
+    port_text = settings["serve_port"] or "8787"
+    try:
+        port = int(port_text)
+    except ValueError as exc:
+        raise AppError("rclone HTTP 端口必须是数字。") from exc
+
+    with serve_lock:
+        if process_alive(serve_process):
+            return serve_status(settings)
+
+        if tcp_open(host, port):
+            raise AppError(f"端口 {host}:{port} 已被占用，请换一个 rclone HTTP 端口。")
+
+        DATA_ROOT.mkdir(parents=True, exist_ok=True)
+        log_path = DATA_ROOT / "rclone-serve.log"
+        serve_log_handle = open(log_path, "ab", buffering=0)
+        serve_log_handle.write(
+            f"\n\n[{datetime.now().isoformat()}] starting rclone serve\n".encode(
+                "utf-8"
+            )
+        )
+
+        cmd = [
+            *rclone_base_cmd(settings),
+            "serve",
+            "http",
+            settings["remote_path"],
+            "--addr",
+            f"{host}:{port}",
+            "--read-only",
+            "--vfs-cache-mode",
+            settings["vfs_cache_mode"] or "full",
+            "--vfs-cache-max-size",
+            settings["vfs_cache_max_size"] or "20G",
+            "--vfs-cache-max-age",
+            settings["vfs_cache_max_age"] or "24h",
+            "--buffer-size",
+            settings["buffer_size"] or "64M",
+            "--vfs-read-chunk-size",
+            settings["vfs_read_chunk_size"] or "64M",
+            "--dir-cache-time",
+            "30m",
+        ]
+        if settings.get("drive_shared_with_me") == "1":
+            cmd.append("--drive-shared-with-me")
+
+        creationflags = 0
+        if os.name == "nt":
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+        serve_process = subprocess.Popen(
+            cmd,
+            stdout=serve_log_handle,
+            stderr=subprocess.STDOUT,
+            cwd=str(APP_ROOT),
+            creationflags=creationflags,
+        )
+
+        if not wait_for_tcp(host, port):
+            code = serve_process.poll()
+            if code is None:
+                serve_process.terminate()
+                try:
+                    serve_process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    serve_process.kill()
+                    serve_process.wait(timeout=3)
+            serve_process = None
+            if serve_log_handle:
+                serve_log_handle.close()
+                serve_log_handle = None
+            if code is not None:
+                raise AppError(f"rclone serve 启动失败，退出码 {code}。", 500)
+            raise AppError("rclone serve 未在预期时间内开放端口。", 500)
+
+    return serve_status(settings)
+
+
+def stop_rclone_serve(settings: dict[str, str]) -> dict[str, Any]:
+    global serve_log_handle
+    global serve_process
+    with serve_lock:
+        if process_alive(serve_process):
+            serve_process.terminate()
+            try:
+                serve_process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                serve_process.kill()
+                serve_process.wait(timeout=5)
+        serve_process = None
+        if serve_log_handle:
+            serve_log_handle.close()
+            serve_log_handle = None
+    return serve_status(settings)
+
+
+def serve_status(settings: dict[str, str]) -> dict[str, Any]:
+    host = settings.get("serve_host") or "127.0.0.1"
+    port = settings.get("serve_port") or "8787"
+    return {
+        "running": process_alive(serve_process),
+        "base_url": f"http://{host}:{port}/",
+        "log_path": str(DATA_ROOT / "rclone-serve.log"),
+    }
+
+
+def stream_url(settings: dict[str, str], rel_path: str) -> str:
+    host = settings.get("serve_host") or "127.0.0.1"
+    port = settings.get("serve_port") or "8787"
+    safe_path = quote(rel_path.replace("\\", "/"), safe="/")
+    return f"http://{host}:{port}/{safe_path}"
+
+
+def detect_players(settings: dict[str, str]) -> list[dict[str, Any]]:
+    players: list[dict[str, Any]] = [
+        {
+            "id": "browser",
+            "name": "系统默认 URL",
+            "path": "",
+            "available": True,
+        }
+    ]
+
+    known = [
+        (
+            "potplayer",
+            "PotPlayer",
+            ["potplayer", "PotPlayerMini64.exe", "PotPlayerMini.exe"],
+            [
+                r"C:\Program Files\DAUM\PotPlayer\PotPlayerMini64.exe",
+                r"C:\Program Files\DAUM\PotPlayer\PotPlayerMini.exe",
+                r"C:\Program Files\PotPlayer\PotPlayerMini64.exe",
+                r"C:\Program Files\PotPlayer\PotPlayerMini.exe",
+            ],
+        ),
+        (
+            "vlc",
+            "VLC",
+            ["vlc", "vlc.exe"],
+            [r"C:\Program Files\VideoLAN\VLC\vlc.exe"],
+        ),
+        ("mpv", "mpv", ["mpv", "mpv.exe"], [r"C:\Program Files\mpv\mpv.exe"]),
+        (
+            "mpc-hc",
+            "MPC-HC",
+            ["mpc-hc64", "mpc-hc64.exe", "mpc-hc", "mpc-hc.exe"],
+            [
+                r"C:\Program Files\MPC-HC\mpc-hc64.exe",
+                r"C:\Program Files (x86)\MPC-HC\mpc-hc.exe",
+            ],
+        ),
+        (
+            "mpc-be",
+            "MPC-BE",
+            ["mpc-be64", "mpc-be64.exe", "mpc-be", "mpc-be.exe"],
+            [
+                r"C:\Program Files\MPC-BE x64\mpc-be64.exe",
+                r"C:\Program Files\MPC-BE\mpc-be64.exe",
+            ],
+        ),
+    ]
+
+    for player_id, name, command_names, common_paths in known:
+        path = None
+        for command_name in command_names:
+            path = shutil.which(command_name)
+            if path:
+                break
+        if not path:
+            for common_path in common_paths:
+                if Path(common_path).exists():
+                    path = common_path
+                    break
+        players.append(
+            {
+                "id": player_id,
+                "name": name,
+                "path": path or "",
+                "available": bool(path),
+            }
+        )
+
+    custom = settings.get("player_path", "").strip()
+    if custom:
+        players.append(
+            {
+                "id": "custom",
+                "name": "自定义播放器",
+                "path": custom,
+                "available": Path(custom).expanduser().exists()
+                or shutil.which(custom) is not None,
+            }
+        )
+    return players
+
+
+def launch_player(settings: dict[str, str], player_id: str, url: str) -> None:
+    if player_id == "browser":
+        if os.name == "nt":
+            os.startfile(url)  # type: ignore[attr-defined]
+        else:
+            webbrowser.open(url)
+        return
+
+    players = {item["id"]: item for item in detect_players(settings)}
+    player = players.get(player_id)
+    if not player or not player.get("path"):
+        raise AppError("没有找到所选播放器，请设置自定义播放器路径。")
+
+    exe = resolve_executable(player["path"])
+    if not exe:
+        raise AppError("播放器路径不可用，请重新设置。")
+
+    subprocess.Popen([exe, url], cwd=str(APP_ROOT))
+
+
+def human_error(exc: BaseException) -> str:
+    text = str(exc).strip()
+    return text or exc.__class__.__name__
+
+
+class Handler(BaseHTTPRequestHandler):
+    state: AppState
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        sys.stderr.write(
+            "%s - - [%s] %s\n"
+            % (self.address_string(), self.log_date_time_string(), fmt % args)
+        )
+
+    def do_OPTIONS(self) -> None:
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "http://127.0.0.1")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.end_headers()
+
+    def do_GET(self) -> None:
+        try:
+            parsed = urlparse(self.path)
+            path = parsed.path
+            if path == "/api/settings":
+                self.send_json(
+                    {
+                        "settings": self.state.store.get_settings(),
+                        "players": detect_players(self.state.store.get_settings()),
+                    }
+                )
+            elif path == "/api/videos":
+                self.handle_list_videos(parsed.query)
+            elif path == "/api/players":
+                self.send_json({"players": detect_players(self.state.store.get_settings())})
+            elif path == "/api/serve/status":
+                settings = self.state.store.get_settings()
+                self.send_json(serve_status(settings))
+            elif path == "/api/video-url":
+                self.handle_video_url(parsed.query)
+            else:
+                self.serve_static(path)
+        except AppError as exc:
+            self.send_json({"error": human_error(exc)}, exc.status)
+        except Exception as exc:
+            self.send_json({"error": human_error(exc)}, 500)
+
+    def do_POST(self) -> None:
+        try:
+            parsed = urlparse(self.path)
+            if parsed.path == "/api/settings":
+                payload = self.read_json()
+                settings = self.state.store.update_settings(payload)
+                self.send_json(
+                    {
+                        "settings": settings,
+                        "players": detect_players(settings),
+                        "serve": serve_status(settings),
+                    }
+                )
+            elif parsed.path == "/api/scan":
+                self.handle_scan()
+            elif parsed.path == "/api/metadata/refresh":
+                self.handle_metadata_refresh()
+            elif parsed.path == "/api/serve/start":
+                settings = self.state.store.get_settings()
+                self.send_json(start_rclone_serve(settings))
+            elif parsed.path == "/api/serve/stop":
+                settings = self.state.store.get_settings()
+                self.send_json(stop_rclone_serve(settings))
+            elif parsed.path == "/api/play":
+                self.handle_play()
+            else:
+                raise AppError("接口不存在。", 404)
+        except AppError as exc:
+            self.send_json({"error": human_error(exc)}, exc.status)
+        except Exception as exc:
+            self.send_json({"error": human_error(exc)}, 500)
+
+    def read_json(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(length)
+        try:
+            value = json.loads(raw.decode("utf-8"))
+        except json.JSONDecodeError as exc:
+            raise AppError("请求 JSON 无法解析。") from exc
+        if not isinstance(value, dict):
+            raise AppError("请求体必须是 JSON 对象。")
+        return value
+
+    def send_json(self, payload: dict[str, Any], status: int = 200) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def serve_static(self, path: str) -> None:
+        if path in ("", "/"):
+            target = STATIC_ROOT / "index.html"
+        else:
+            rel = unquote(path.lstrip("/"))
+            target = (STATIC_ROOT / rel).resolve()
+            if STATIC_ROOT.resolve() not in target.parents and target != STATIC_ROOT:
+                raise AppError("静态文件路径无效。", 404)
+
+        if not target.exists() or not target.is_file():
+            raise AppError("文件不存在。", 404)
+
+        content_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        body = target.read_bytes()
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def handle_list_videos(self, query_string: str) -> None:
+        settings = self.state.store.get_settings()
+        params = parse_qs(query_string)
+        query = params.get("q", [""])[0].strip()
+        limit = int(params.get("limit", ["500"])[0] or "500")
+        offset = int(params.get("offset", ["0"])[0] or "0")
+        result = self.state.store.list_videos(
+            settings["remote_path"],
+            query=query,
+            limit=limit,
+            offset=offset,
+        )
+        self.send_json(result)
+
+    def handle_scan(self) -> None:
+        payload = self.read_json()
+        if payload:
+            settings = self.state.store.update_settings(payload)
+        else:
+            settings = self.state.store.get_settings()
+        videos = scan_videos(settings)
+        result = self.state.store.replace_videos(settings["remote_path"], videos)
+        metadata_result = {"metadata_total": 0, "metadata_done": 0, "metadata_failed": 0}
+        if settings.get("metadata_enabled", "1") == "1":
+            force = bool(payload.get("force_metadata"))
+            metadata_result = enrich_pending_videos(
+                self.state.store,
+                settings["remote_path"],
+                force=force,
+            )
+        self.send_json(
+            {"remote_path": settings["remote_path"], **result, **metadata_result}
+        )
+
+    def handle_metadata_refresh(self) -> None:
+        payload = self.read_json()
+        if payload:
+            settings = self.state.store.update_settings(payload)
+        else:
+            settings = self.state.store.get_settings()
+        force = bool(payload.get("force_metadata"))
+        result = enrich_pending_videos(
+            self.state.store,
+            settings["remote_path"],
+            force=force,
+        )
+        self.send_json({"remote_path": settings["remote_path"], **result})
+
+    def handle_video_url(self, query_string: str) -> None:
+        params = parse_qs(query_string)
+        video_id = int(params.get("id", ["0"])[0] or "0")
+        video = self.state.store.get_video(video_id)
+        if not video:
+            raise AppError("视频不存在。", 404)
+        settings = self.state.store.get_settings()
+        start_rclone_serve(settings)
+        self.send_json({"url": stream_url(settings, video["rel_path"])})
+
+    def handle_play(self) -> None:
+        payload = self.read_json()
+        video_id = int(payload.get("id") or 0)
+        video = self.state.store.get_video(video_id)
+        if not video:
+            raise AppError("视频不存在。", 404)
+
+        settings = self.state.store.get_settings()
+        player_id = str(payload.get("player_id") or settings.get("player_id") or "browser")
+        start_rclone_serve(settings)
+        url = stream_url(settings, video["rel_path"])
+        launch_player(settings, player_id, url)
+        self.send_json({"url": url, "player_id": player_id})
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="CloudCinema local rclone streamer")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8750)
+    parser.add_argument("--rclone", default=None)
+    parser.add_argument("--config", default=None)
+    parser.add_argument("--remote", default=None)
+    parser.add_argument("--open", action="store_true", help="Open the web UI")
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    store = Store(DB_PATH)
+    initial: dict[str, str] = {}
+    if args.rclone:
+        initial["rclone_path"] = args.rclone
+    if args.config:
+        initial["config_path"] = args.config
+    if args.remote:
+        initial["remote_path"] = args.remote
+    if initial:
+        store.update_settings(initial)
+
+    Handler.state = AppState(store=store)
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    url = f"http://{args.host}:{args.port}/"
+    print(f"CloudCinema running at {url}")
+    print(f"Database: {DB_PATH}")
+    if args.open:
+        threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop_rclone_serve(store.get_settings())
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>CloudCinema</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div>
+        <h1>CloudCinema</h1>
+        <p id="statusText">本地 rclone 流式播放</p>
+      </div>
+      <div class="topbar-actions">
+        <button id="startServeBtn" type="button">启动服务</button>
+        <button id="stopServeBtn" type="button" class="secondary">停止服务</button>
+      </div>
+    </header>
+
+    <main class="layout">
+      <section class="panel settings-panel" aria-label="设置">
+        <div class="panel-title">
+          <h2>设置</h2>
+          <button id="saveBtn" type="button" class="secondary">保存</button>
+        </div>
+
+        <label>
+          rclone
+          <input id="rclonePath" autocomplete="off" placeholder="rclone" />
+        </label>
+
+        <label>
+          rclone.conf 或配置目录
+          <input id="configPath" autocomplete="off" placeholder="C:\Users\Name\AppData\Roaming\rclone\rclone.conf" />
+        </label>
+
+        <label>
+          remote 路径
+          <input id="remotePath" autocomplete="off" placeholder="gdrive:Movies" />
+        </label>
+
+        <label class="check-row">
+          <input id="sharedWithMe" type="checkbox" />
+          <span>使用 --drive-shared-with-me</span>
+        </label>
+
+        <label class="check-row">
+          <input id="metadataEnabled" type="checkbox" />
+          <span>扫描后提取标题和元数据</span>
+        </label>
+
+        <div class="two-col">
+          <label>
+            HTTP 主机
+            <input id="serveHost" autocomplete="off" />
+          </label>
+          <label>
+            HTTP 端口
+            <input id="servePort" inputmode="numeric" autocomplete="off" />
+          </label>
+        </div>
+
+        <div class="two-col">
+          <label>
+            VFS 缓存
+            <input id="vfsCacheMaxSize" autocomplete="off" />
+          </label>
+          <label>
+            缓存时间
+            <input id="vfsCacheMaxAge" autocomplete="off" />
+          </label>
+        </div>
+
+        <div class="two-col">
+          <label>
+            buffer
+            <input id="bufferSize" autocomplete="off" />
+          </label>
+          <label>
+            chunk
+            <input id="vfsReadChunkSize" autocomplete="off" />
+          </label>
+        </div>
+
+        <label>
+          自定义播放器
+          <input id="playerPath" autocomplete="off" placeholder="PotPlayerMini64.exe 路径" />
+        </label>
+      </section>
+
+      <section class="content">
+        <div class="toolbar">
+          <div class="search-wrap">
+            <input id="searchInput" placeholder="搜索片名或路径" autocomplete="off" />
+          </div>
+          <select id="playerSelect" aria-label="播放器"></select>
+          <button id="scanBtn" type="button">扫描视频</button>
+          <button id="metadataBtn" type="button" class="secondary">刷新元数据</button>
+        </div>
+
+        <div class="stats">
+          <span id="videoCount">0 个视频</span>
+          <span id="serveState">服务未启动</span>
+        </div>
+
+        <div id="message" class="message hidden"></div>
+        <div id="videoList" class="video-list"></div>
+      </section>
+    </main>
+
+    <script src="/app.js"></script>
+  </body>
+</html>

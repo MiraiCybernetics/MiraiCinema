@@ -1,0 +1,73 @@
+# CloudCinema
+
+CloudCinema 是一个本地 Python 小程序，用 rclone 作为 Google Drive 后端，为 PotPlayer、VLC、mpv、MPC-HC/MPC-BE 等播放器提供本地 HTTP 流式播放地址。
+
+## 设计假设
+
+- Python 不直接引用 rclone 的 Go 源码，而是调用本机 `rclone` 可执行文件。
+- rclone 负责 Google Drive API、授权、Range 读取、VFS 缓存和 HTTP 服务。
+- CloudCinema 负责配置、扫描、SQLite 索引、前端展示和播放器启动。
+- CloudCinema 会用 LLM 从文件名提取标题、年份、季集号，再用 TMDb 或 Wikidata 补充中文片名、演员、封面和简介。
+- 播放不是全量预下载，但看完整个文件时网络传输量仍接近文件大小。
+
+## 运行
+
+```powershell
+python app.py --open
+```
+
+默认访问：
+
+```text
+http://127.0.0.1:8750/
+```
+
+也可以启动时写入初始配置：
+
+```powershell
+python app.py --open --config "D:\path\to\rclone.conf" --remote "gdrive:Movies"
+```
+
+## 配置
+
+在页面中填写：
+
+- `rclone`：通常填 `rclone`，或填 `rclone.exe` 的完整路径。
+- `rclone.conf`：你的 rclone 配置文件路径；也可以填 rclone 配置目录，程序会自动使用其中的 `rclone.conf`。
+- `remote 路径`：例如 `gdrive:Movies`。
+- `使用 --drive-shared-with-me`：文件在“与我共享”中时可勾选。
+- `扫描后提取标题和元数据`：启用后，扫描会跳过已经完成元数据的文件，只处理新增或失败的文件。
+- `自定义播放器`：如果没有自动检测到 PotPlayer 等播放器，填播放器 exe 路径。
+
+## 元数据
+
+程序会读取项目根目录的 `.env`。支持这些变量：
+
+```text
+LLM_API_KEY=...
+LLM_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
+LLM_MODEL=qwen3.6-plus
+
+# 可选；有它时优先用 TMDb，中文标题、演员和海报覆盖率更高。
+TMDB_API_KEY=...
+TMDB_LANGUAGE=zh-CN
+```
+
+也兼容 `DASHSCOPE_API_KEY`、`DASHSCOPE_BASE_URL`、`TMDB_BEARER_TOKEN`。
+
+没有 `TMDB_API_KEY` 时会回退到 Wikidata 公共接口，能补充一部分中文名、年份、演员和图片。
+
+## 工作流
+
+1. 保存设置。
+2. 点击“扫描视频”，程序会调用 `rclone lsjson`，并把视频文件和元数据写入 `data/cloudcinema.db`。
+3. 点击“播放”，程序会启动 `rclone serve http`，生成本地 URL，再调用播放器打开。
+
+## 数据文件
+
+- SQLite：`data/cloudcinema.db`
+- rclone serve 日志：`data/rclone-serve.log`
+
+## 说明
+
+rclone HTTP 服务默认监听 `127.0.0.1:8787`，只给本机播放器使用。前端服务默认监听 `127.0.0.1:8750`。
