@@ -6,6 +6,7 @@ const els = {
   saveBtn: document.querySelector("#saveBtn"),
   scanBtn: document.querySelector("#scanBtn"),
   metadataBtn: document.querySelector("#metadataBtn"),
+  llmBtn: document.querySelector("#llmBtn"),
   searchInput: document.querySelector("#searchInput"),
   playerSelect: document.querySelector("#playerSelect"),
   videoCount: document.querySelector("#videoCount"),
@@ -131,6 +132,7 @@ function setBusy(button, busy) {
 function setTaskBusy(busy) {
   els.scanBtn.disabled = busy;
   els.metadataBtn.disabled = busy;
+  els.llmBtn.disabled = busy;
 }
 
 function renderJob(snapshot) {
@@ -238,6 +240,10 @@ function yearFor(video) {
   return video.release_year || video.parsed_year || "";
 }
 
+function seriesKey(video) {
+  return titleFor(video).trim().toLocaleLowerCase();
+}
+
 function seasonFor(video) {
   return Number(video.season_number || 1);
 }
@@ -266,7 +272,7 @@ function renderVideos() {
     const isEpisode =
       video.media_type === "tv" || video.season_number || video.episode_number;
     if (isEpisode) {
-      const key = `${titleFor(video)}|${yearFor(video)}`;
+      const key = seriesKey(video);
       if (!series.has(key)) {
         series.set(key, []);
       }
@@ -400,6 +406,16 @@ function renderSeriesGroup(episodes) {
     return seasonFor(a) - seasonFor(b) || episodeFor(a) - episodeFor(b);
   });
   const first = sorted[0];
+  const posterSource = sorted.find((video) => video.poster_url) || first;
+  const bySeason = new Map();
+  for (const video of sorted) {
+    const season = seasonFor(video);
+    if (!bySeason.has(season)) {
+      bySeason.set(season, []);
+    }
+    bySeason.get(season).push(video);
+  }
+
   const group = document.createElement("article");
   group.className = "series-group is-collapsed";
 
@@ -407,21 +423,20 @@ function renderSeriesGroup(episodes) {
   header.className = "series-header";
   header.tabIndex = 0;
   header.setAttribute("role", "button");
-  if (first.poster_url) {
+  if (posterSource.poster_url) {
     const poster = document.createElement("img");
     poster.className = "series-poster";
-    poster.src = first.poster_url;
+    poster.src = posterSource.poster_url;
     poster.alt = "";
     poster.loading = "lazy";
     header.appendChild(poster);
   }
   const titleWrap = document.createElement("div");
   const title = document.createElement("h3");
-  const year = yearFor(first);
-  title.textContent = year ? `${titleFor(first)} (${year})` : titleFor(first);
+  title.textContent = titleFor(first);
   const meta = document.createElement("div");
   meta.className = "video-meta";
-  meta.textContent = `${sorted.length} 集${first.metadata_source ? ` · 来源：${first.metadata_source}` : ""}`;
+  meta.textContent = `${bySeason.size} 季 · ${sorted.length} 集${first.metadata_source ? ` · 来源：${first.metadata_source}` : ""}`;
   titleWrap.append(title, meta);
   header.appendChild(titleWrap);
 
@@ -451,21 +466,43 @@ function renderSeriesGroup(episodes) {
     }
   });
 
-  const bySeason = new Map();
-  for (const video of sorted) {
-    const season = seasonFor(video);
-    if (!bySeason.has(season)) {
-      bySeason.set(season, []);
-    }
-    bySeason.get(season).push(video);
-  }
-
   for (const [season, seasonEpisodes] of bySeason) {
     const seasonBlock = document.createElement("div");
-    seasonBlock.className = "season-block";
+    seasonBlock.className = "season-block is-collapsed";
+    const seasonHeader = document.createElement("div");
+    seasonHeader.className = "season-header";
+    seasonHeader.tabIndex = 0;
+    seasonHeader.setAttribute("role", "button");
     const seasonTitle = document.createElement("h4");
     seasonTitle.textContent = `Season ${String(season).padStart(2, "0")}`;
-    seasonBlock.appendChild(seasonTitle);
+    const seasonMeta = document.createElement("span");
+    seasonMeta.className = "season-meta";
+    seasonMeta.textContent = `${seasonEpisodes.length} 集`;
+    const seasonToggle = document.createElement("span");
+    seasonToggle.className = "season-toggle";
+    seasonToggle.textContent = "展开";
+    seasonHeader.append(seasonTitle, seasonMeta, seasonToggle);
+    seasonBlock.appendChild(seasonHeader);
+
+    const episodeList = document.createElement("div");
+    episodeList.className = "season-episodes";
+
+    function setSeasonCollapsed(collapsed) {
+      seasonBlock.classList.toggle("is-collapsed", collapsed);
+      seasonToggle.textContent = collapsed ? "展开" : "收起";
+    }
+
+    function toggleSeason() {
+      setSeasonCollapsed(!seasonBlock.classList.contains("is-collapsed"));
+    }
+
+    seasonHeader.addEventListener("click", toggleSeason);
+    seasonHeader.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        toggleSeason();
+      }
+    });
 
     for (const video of seasonEpisodes) {
       const row = document.createElement("div");
@@ -480,8 +517,9 @@ function renderSeriesGroup(episodes) {
       meta.textContent = `${formatBytes(video.size)} · ${video.rel_path}`;
       const actions = renderVideoActions(video.id);
       row.append(label, meta, actions);
-      seasonBlock.appendChild(row);
+      episodeList.appendChild(row);
     }
+    seasonBlock.appendChild(episodeList);
     content.appendChild(seasonBlock);
   }
 
@@ -589,6 +627,27 @@ async function refreshMetadata(force = false) {
   }
 }
 
+async function refreshLlmParse() {
+  setTaskBusy(true);
+  showMessage("已提交重跑 LLM 解析任务");
+  try {
+    await persistSettings();
+    const snapshot = await api("/api/metadata/refresh", {
+      method: "POST",
+      body: JSON.stringify({
+        ...formSettings(),
+        force_metadata: true,
+        force_llm_parse: true,
+      }),
+    });
+    renderJob(snapshot);
+    await pollJobUntilDone();
+  } catch (error) {
+    showMessage(error.message, true);
+    setTaskBusy(false);
+  }
+}
+
 async function loadVideos() {
   const query = encodeURIComponent(els.searchInput.value.trim());
   const payload = await api(`/api/videos?q=${query}&limit=1000`);
@@ -670,6 +729,7 @@ els.searchInput.addEventListener("input", () => {
 els.saveBtn.addEventListener("click", saveSettings);
 els.scanBtn.addEventListener("click", scanVideos);
 els.metadataBtn.addEventListener("click", () => refreshMetadata(false));
+els.llmBtn.addEventListener("click", refreshLlmParse);
 els.metadataBtn.addEventListener("contextmenu", (event) => {
   event.preventDefault();
   refreshMetadata(true);

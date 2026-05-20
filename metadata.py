@@ -128,8 +128,14 @@ def load_metadata_config(app_root: Path) -> MetadataConfig:
     )
 
 
-def enrich_video_metadata(video: dict[str, Any], config: MetadataConfig) -> dict[str, Any]:
-    parsed = parse_with_llm(video, config)
+def enrich_video_metadata(
+    video: dict[str, Any],
+    config: MetadataConfig,
+    force_llm_parse: bool = False,
+) -> dict[str, Any]:
+    parsed = None if force_llm_parse else cached_llm_parse(video)
+    if parsed is None:
+        parsed = parse_with_llm(video, config)
     source_result = search_tmdb(parsed, config) if config.tmdb_api_key else None
     if not source_result:
         source_result = search_wikidata(parsed)
@@ -191,6 +197,23 @@ def enrich_video_metadata(video: dict[str, Any], config: MetadataConfig) -> dict
     ):
         result["media_type"] = "tv"
     return result
+
+
+def cached_llm_parse(video: dict[str, Any]) -> dict[str, Any] | None:
+    raw = video.get("metadata_json") or "{}"
+    try:
+        metadata = json.loads(raw) if isinstance(raw, str) else raw
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(metadata, dict):
+        return None
+    parsed = metadata.get("parsed") or {}
+    if not isinstance(parsed, dict) or parsed.get("parser") != "llm":
+        return None
+    cached = normalize_parse(parsed)
+    cached["parser"] = "llm"
+    cached["cached"] = True
+    return cached
 
 
 def parse_with_llm(video: dict[str, Any], config: MetadataConfig) -> dict[str, Any]:

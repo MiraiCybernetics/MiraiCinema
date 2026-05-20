@@ -485,7 +485,9 @@ class Store:
             rows = conn.execute(
                 f"""
                 SELECT id, remote_path, rel_path, name, size, mime_type, mod_time,
-                       scanned_at, metadata_status
+                       scanned_at, media_type, parsed_title, parsed_year,
+                       season_number, episode_number, episode_title,
+                       metadata_status, metadata_json
                 FROM videos
                 WHERE {where}
                 ORDER BY name COLLATE NOCASE
@@ -668,6 +670,7 @@ def enrich_pending_videos(
     store: Store,
     remote_path: str,
     force: bool = False,
+    force_llm_parse: bool = False,
     progress: ProgressCallback | None = None,
 ) -> dict[str, int]:
     config = load_metadata_config(APP_ROOT)
@@ -681,7 +684,11 @@ def enrich_pending_videos(
                 "message": f"需要处理 {len(pending)} 个元数据，并发 {config.metadata_workers}，LLM_RPM {config.llm_rpm}",
                 "done": 0,
                 "total": len(pending),
-                "log": f"元数据待处理 {len(pending)} 个，并发 {config.metadata_workers}，LLM_RPM {config.llm_rpm}",
+                "log": (
+                    f"元数据待处理 {len(pending)} 个，并发 {config.metadata_workers}，"
+                    f"LLM_RPM {config.llm_rpm}，"
+                    f"LLM解析{'强制刷新' if force_llm_parse else '使用缓存'}"
+                ),
             }
         )
 
@@ -694,7 +701,11 @@ def enrich_pending_videos(
                 }
             )
         try:
-            metadata = enrich_video_metadata(video, config)
+            metadata = enrich_video_metadata(
+                video,
+                config,
+                force_llm_parse=force_llm_parse,
+            )
             store.update_video_metadata(int(video["id"]), metadata)
             title = metadata.get("display_title") or metadata.get("parsed_title") or video["name"]
             return True, title, metadata, ""
@@ -795,6 +806,7 @@ def run_scan_job(
                 store,
                 settings["remote_path"],
                 force=force_metadata,
+                force_llm_parse=False,
                 progress=lambda payload: update_job_from_progress(job_id, payload),
             )
         summary.update(metadata_result)
@@ -808,12 +820,14 @@ def run_metadata_job(
     store: Store,
     settings: dict[str, str],
     force_metadata: bool,
+    force_llm_parse: bool,
 ) -> None:
     try:
         result = enrich_pending_videos(
             store,
             settings["remote_path"],
             force=force_metadata,
+            force_llm_parse=force_llm_parse,
             progress=lambda payload: update_job_from_progress(job_id, payload),
         )
         job_manager.finish(job_id, "元数据任务完成", result)
@@ -1224,6 +1238,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.state.store,
                 dict(settings),
                 bool(payload.get("force_metadata")),
+                bool(payload.get("force_llm_parse")),
             ),
             daemon=True,
         )

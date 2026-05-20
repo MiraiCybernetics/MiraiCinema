@@ -212,7 +212,7 @@ label select {
 
 .toolbar {
   display: grid;
-  grid-template-columns: minmax(200px, 1fr) minmax(170px, 240px) auto auto;
+  grid-template-columns: minmax(200px, 1fr) minmax(170px, 240px) auto auto auto;
   gap: 12px;
   align-items: center;
 }
@@ -447,9 +447,36 @@ label select {
 }
 
 .season-block h4 {
-  margin: 0 0 8px;
+  margin: 0;
   color: var(--muted);
   font-size: 13px;
+}
+
+.season-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 36px;
+  cursor: pointer;
+}
+
+.season-meta {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.season-toggle {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.season-episodes {
+  margin-top: 8px;
+}
+
+.season-block.is-collapsed .season-episodes {
+  display: none;
 }
 
 .episode-row {
