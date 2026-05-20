@@ -59,8 +59,11 @@ WIKIDATA_MOVING_IMAGE_QIDS = {
     "Q5398426",  # television series
     "Q1259759",  # miniseries
     "Q21191270",  # television series episode
-    "Q3464665",  # television episode
     "Q63952888",  # anime television series
+}
+WIKIDATA_TV_PART_QIDS = {
+    "Q3464665",  # television series season
+    "Q21191270",  # television series episode
 }
 
 
@@ -523,6 +526,10 @@ def score_wikidata(
     instance_ids = set(claim_entity_ids(claims, "P31"))
     if "Q5" in instance_ids:
         return -50
+    if parsed.get("media_type") == "tv" and is_wikidata_tv_part(
+        entity, search_item, instance_ids
+    ):
+        return -80
     description = (
         str(search_item.get("description") or "")
         + " "
@@ -552,6 +559,29 @@ def score_wikidata(
     if instance_ids & WIKIDATA_MOVING_IMAGE_QIDS:
         score += 10
     return score
+
+
+def is_wikidata_tv_part(
+    entity: dict[str, Any], search_item: dict[str, Any], instance_ids: set[str]
+) -> bool:
+    if instance_ids & WIKIDATA_TV_PART_QIDS:
+        return True
+    labels = entity.get("labels") or {}
+    label_text = " ".join(
+        label.get("value", "")
+        for key, label in labels.items()
+        if key in {"zh", "zh-cn", "zh-hans", "en", "ja", "ko"}
+    )
+    description = (
+        str(search_item.get("description") or "")
+        + " "
+        + pick_description(entity.get("descriptions") or {})
+    )
+    text = f"{label_text} {description}"
+    return bool(
+        re.search(r"(?i)\b(?:season|series)\s*\d+\b", text)
+        or re.search(r"第\s*[一二三四五六七八九十百\d]+\s*季", text)
+    )
 
 
 def wikidata_labels(entity_ids: list[str]) -> list[str]:

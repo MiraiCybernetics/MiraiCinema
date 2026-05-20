@@ -247,12 +247,42 @@ function titleFor(video) {
   );
 }
 
+function stripSeasonTitle(value) {
+  return String(value || "")
+    .replace(/\s*[,，]?\s*(?:season|series)\s*\d+\s*$/i, "")
+    .replace(/\s*[（(]\s*第?\s*[一二三四五六七八九十百\d]+\s*[季部]\s*[)）]\s*$/u, "")
+    .replace(/\s*第?\s*[一二三四五六七八九十百\d]+\s*[季部]\s*$/u, "")
+    .trim();
+}
+
+function seriesTitleFor(video) {
+  return (
+    stripSeasonTitle(video.parsed_title) ||
+    stripSeasonTitle(video.original_title) ||
+    stripSeasonTitle(video.chinese_title) ||
+    stripSeasonTitle(video.display_title) ||
+    video.name
+  );
+}
+
+function seriesDisplayTitle(episodes) {
+  for (const field of ["chinese_title", "display_title", "parsed_title", "original_title"]) {
+    for (const video of episodes) {
+      const title = stripSeasonTitle(video[field]);
+      if (title) {
+        return title;
+      }
+    }
+  }
+  return seriesTitleFor(episodes[0] || {});
+}
+
 function yearFor(video) {
   return video.release_year || video.parsed_year || "";
 }
 
 function seriesKey(video) {
-  return titleFor(video).trim().toLocaleLowerCase();
+  return seriesTitleFor(video).trim().toLocaleLowerCase();
 }
 
 function seasonFor(video) {
@@ -444,7 +474,7 @@ function renderSeriesGroup(episodes) {
   }
   const titleWrap = document.createElement("div");
   const title = document.createElement("h3");
-  title.textContent = titleFor(first);
+  title.textContent = seriesDisplayTitle(sorted);
   const meta = document.createElement("div");
   meta.className = "video-meta";
   meta.textContent = `${bySeason.size} 季 · ${sorted.length} 集${first.metadata_source ? ` · 来源：${first.metadata_source}` : ""}`;
