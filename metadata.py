@@ -333,18 +333,20 @@ def normalize_parse(value: dict[str, Any]) -> dict[str, Any]:
 
 
 def search_tmdb(parsed: dict[str, Any], config: MetadataConfig) -> dict[str, Any] | None:
-    query = parsed.get("chinese_title") or parsed.get("title") or parsed.get("original_title")
-    if not query:
+    queries = unique_strings(
+        [
+            parsed.get("chinese_title"),
+            parsed.get("title"),
+            parsed.get("original_title"),
+        ]
+    )
+    if not queries:
         return None
     media_type = parsed.get("media_type") or "movie"
     candidates: list[dict[str, Any]] = []
-    if media_type == "tv":
-        candidates.extend(tmdb_search("tv", query, parsed.get("year"), config))
-    elif media_type == "movie":
-        candidates.extend(tmdb_search("movie", query, parsed.get("year"), config))
-    else:
-        candidates.extend(tmdb_search("movie", query, parsed.get("year"), config))
-        candidates.extend(tmdb_search("tv", query, parsed.get("year"), config))
+    for query in queries:
+        candidates.extend(tmdb_candidates_for_query(media_type, query, parsed.get("year"), config))
+    candidates = dedupe_tmdb_candidates(candidates)
 
     best = pick_tmdb_candidate(candidates, parsed)
     if not best:
@@ -384,6 +386,40 @@ def search_tmdb(parsed: dict[str, Any], config: MetadataConfig) -> dict[str, Any
     }
 
 
+def tmdb_candidates_for_query(
+    media_type: str, query: str, year: int | None, config: MetadataConfig
+) -> list[dict[str, Any]]:
+    if media_type == "tv":
+        return tmdb_search("tv", query, None, config)
+    if media_type == "movie":
+        return tmdb_search_with_year_fallback("movie", query, year, config)
+    return [
+        *tmdb_search_with_year_fallback("movie", query, year, config),
+        *tmdb_search("tv", query, None, config),
+    ]
+
+
+def tmdb_search_with_year_fallback(
+    kind: str, query: str, year: int | None, config: MetadataConfig
+) -> list[dict[str, Any]]:
+    results = tmdb_search(kind, query, year, config)
+    if year:
+        results.extend(tmdb_search(kind, query, None, config))
+    return results
+
+
+def dedupe_tmdb_candidates(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    deduped: list[dict[str, Any]] = []
+    seen: set[tuple[str, Any]] = set()
+    for item in candidates:
+        key = (str(item.get("media_type") or ""), item.get("id"))
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(item)
+    return deduped
+
+
 def tmdb_search(
     kind: str, query: str, year: int | None, config: MetadataConfig
 ) -> list[dict[str, Any]]:
@@ -416,26 +452,39 @@ def pick_tmdb_candidate(
 ) -> dict[str, Any] | None:
     if not candidates:
         return None
-    target_title = normalize_title(parsed.get("title") or parsed.get("chinese_title") or "")
+    target_titles = unique_strings(
+        [
+            parsed.get("title"),
+            parsed.get("chinese_title"),
+            parsed.get("original_title"),
+        ]
+    )
+    target_norms = {normalize_title(title) for title in target_titles if normalize_title(title)}
     target_year = parsed.get("year")
+    media_type = parsed.get("media_type") or ""
 
     def score(item: dict[str, Any]) -> tuple[int, float]:
         title = item.get("title") or item.get("name") or ""
         original = item.get("original_title") or item.get("original_name") or ""
+        title_norm = normalize_title(title)
+        original_norm = normalize_title(original)
+        candidate_norms = {value for value in [title_norm, original_norm] if value}
         item_year = year_from_date(item.get("release_date") or item.get("first_air_date") or "")
         title_score = 0
-        if target_title and normalize_title(title) == target_title:
-            title_score += 40
-        if target_title and normalize_title(original) == target_title:
-            title_score += 35
-        if target_title and target_title in normalize_title(title):
+        title_score += 45 * len(candidate_norms & target_norms)
+        if any(
+            target in candidate
+            for target in target_norms
+            for candidate in candidate_norms
+            if target
+        ):
             title_score += 18
-        if target_year and item_year == target_year:
+        if media_type != "tv" and target_year and item_year == target_year:
             title_score += 25
         return (title_score, float(item.get("popularity") or 0))
 
     best = max(candidates, key=score)
-    return best if score(best)[0] >= 18 else best
+    return best if score(best)[0] >= 18 else None
 
 
 def search_wikidata(parsed: dict[str, Any]) -> dict[str, Any] | None:
