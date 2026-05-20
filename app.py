@@ -65,6 +65,7 @@ DEFAULT_SETTINGS = {
     "vfs_cache_mode": "full",
     "vfs_cache_max_size": "20G",
     "vfs_cache_max_age": "24h",
+    "vfs_cache_dir": str(DATA_ROOT / "vfs-cache"),
     "buffer_size": "64M",
     "vfs_read_chunk_size": "64M",
     "player_id": "browser",
@@ -77,6 +78,10 @@ serve_process: subprocess.Popen[bytes] | None = None
 serve_log_handle: Any = None
 
 
+class JobCancelled(Exception):
+    pass
+
+
 class JobManager:
     def __init__(self) -> None:
         self.lock = threading.RLock()
@@ -85,7 +90,7 @@ class JobManager:
 
     def start(self, kind: str, title: str) -> dict[str, Any]:
         with self.lock:
-            if self.current and self.current.get("status") == "running":
+            if self.current and self.current.get("status") in ("running", "canceling"):
                 raise AppError("已有扫描任务正在运行，请等待完成。")
             job = {
                 "id": uuid.uuid4().hex,
@@ -122,6 +127,8 @@ class JobManager:
             job = self._job(job_id)
             if not job:
                 return
+            if job.get("status") not in ("running", "canceling"):
+                return
             if phase is not None:
                 job["phase"] = phase
             if message is not None:
@@ -147,6 +154,9 @@ class JobManager:
             job = self._job(job_id)
             if not job:
                 return
+            if job.get("status") == "canceling":
+                self.canceled(job_id, "任务已终止")
+                return
             job["status"] = "done"
             job["phase"] = "done"
             job["message"] = message
@@ -168,6 +178,32 @@ class JobManager:
             job["finished_at"] = datetime.now(timezone.utc).isoformat()
             self._append_log(job, f"失败：{error}")
 
+    def cancel_current(self) -> dict[str, Any]:
+        with self.lock:
+            if not self.current or self.current.get("status") not in ("running", "canceling"):
+                return self.snapshot()
+            self.current["status"] = "canceling"
+            self.current["phase"] = "canceling"
+            self.current["message"] = "正在终止任务，已开始的请求会先结束。"
+            self._append_log(self.current, "收到终止请求")
+            return self.snapshot()
+
+    def canceled(self, job_id: str, message: str) -> None:
+        with self.lock:
+            job = self._job(job_id)
+            if not job:
+                return
+            job["status"] = "canceled"
+            job["phase"] = "canceled"
+            job["message"] = message
+            job["finished_at"] = datetime.now(timezone.utc).isoformat()
+            self._append_log(job, message)
+
+    def is_cancel_requested(self, job_id: str) -> bool:
+        with self.lock:
+            job = self._job(job_id)
+            return bool(job and job.get("status") in ("canceling", "canceled"))
+
     def log(self, job_id: str, message: str) -> None:
         with self.lock:
             job = self._job(job_id)
@@ -180,7 +216,7 @@ class JobManager:
                 return {"running": False, "job": None}
             job = dict(self.current)
             job["logs"] = list(self.current.get("logs") or [])
-            return {"running": job.get("status") == "running", "job": job}
+            return {"running": job.get("status") in ("running", "canceling"), "job": job}
 
     def _job(self, job_id: str) -> dict[str, Any] | None:
         if self.current and self.current.get("id") == job_id:
@@ -559,6 +595,17 @@ def resolve_config_path(value: str) -> Path:
     return path
 
 
+def resolve_vfs_cache_dir(settings: dict[str, str]) -> Path:
+    value = settings.get("vfs_cache_dir") or DEFAULT_SETTINGS["vfs_cache_dir"]
+    return Path(clean_path(value)).expanduser().resolve()
+
+
+def ensure_project_cache_dir(path: Path) -> None:
+    app_root = APP_ROOT.resolve()
+    if path != app_root and app_root not in path.parents:
+        raise AppError(f"VFS 缓存目录必须位于项目目录下：{app_root}")
+
+
 def rclone_base_cmd(settings: dict[str, str]) -> list[str]:
     exe = resolve_executable(settings["rclone_path"])
     if not exe:
@@ -572,8 +619,11 @@ ProgressCallback = Callable[[dict[str, Any]], None]
 def scan_videos(
     settings: dict[str, str],
     progress: ProgressCallback | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> list[dict[str, Any]]:
     validate_settings(settings)
+    if cancelled and cancelled():
+        raise JobCancelled()
     if progress:
         progress(
             {
@@ -599,6 +649,8 @@ def scan_videos(
         encoding="utf-8",
         errors="replace",
     )
+    if cancelled and cancelled():
+        raise JobCancelled()
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout).strip()
         raise AppError(f"rclone 扫描失败：{detail or '未知错误'}", 500)
@@ -621,6 +673,8 @@ def scan_videos(
 
     videos: list[dict[str, Any]] = []
     for index, item in enumerate(items, start=1):
+        if cancelled and cancelled():
+            raise JobCancelled()
         rel_path = str(item.get("Path") or item.get("Name") or "")
         name = str(item.get("Name") or Path(rel_path).name)
         if progress and (index == 1 or index % 50 == 0 or index == len(items)):
@@ -663,6 +717,7 @@ def enrich_pending_videos(
     force: bool = False,
     force_llm_parse: bool = False,
     progress: ProgressCallback | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> dict[str, int]:
     config = load_metadata_config(APP_ROOT)
     pending = store.videos_needing_metadata(remote_path, force=force)
@@ -684,6 +739,8 @@ def enrich_pending_videos(
         )
 
     def process_one(video: dict[str, Any]) -> tuple[bool, str, dict[str, Any] | None, str]:
+        if cancelled and cancelled():
+            raise JobCancelled()
         if progress:
             progress(
                 {
@@ -719,6 +776,10 @@ def enrich_pending_videos(
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = [executor.submit(process_one, video) for video in pending]
         for future in concurrent.futures.as_completed(futures):
+            if cancelled and cancelled():
+                for pending_future in futures:
+                    pending_future.cancel()
+                raise JobCancelled()
             ok, title, _metadata, error = future.result()
             with summary_lock:
                 completed += 1
@@ -770,6 +831,7 @@ def run_scan_job(
         videos = scan_videos(
             settings,
             progress=lambda payload: update_job_from_progress(job_id, payload),
+            cancelled=lambda: job_manager.is_cancel_requested(job_id),
         )
         job_manager.update(
             job_id,
@@ -799,9 +861,12 @@ def run_scan_job(
                 force=force_metadata,
                 force_llm_parse=False,
                 progress=lambda payload: update_job_from_progress(job_id, payload),
+                cancelled=lambda: job_manager.is_cancel_requested(job_id),
             )
         summary.update(metadata_result)
         job_manager.finish(job_id, "扫描任务完成", summary)
+    except JobCancelled:
+        job_manager.canceled(job_id, "任务已终止")
     except Exception as exc:
         job_manager.fail(job_id, human_error(exc))
 
@@ -820,8 +885,11 @@ def run_metadata_job(
             force=force_metadata,
             force_llm_parse=force_llm_parse,
             progress=lambda payload: update_job_from_progress(job_id, payload),
+            cancelled=lambda: job_manager.is_cancel_requested(job_id),
         )
         job_manager.finish(job_id, "元数据任务完成", result)
+    except JobCancelled:
+        job_manager.canceled(job_id, "任务已终止")
     except Exception as exc:
         job_manager.fail(job_id, human_error(exc))
 
@@ -829,6 +897,8 @@ def run_metadata_job(
 def run_job_safe(job_id: str, target: Callable[..., None], *args: Any) -> None:
     try:
         target(job_id, *args)
+    except JobCancelled:
+        job_manager.canceled(job_id, "任务已终止")
     except BaseException as exc:
         job_manager.fail(job_id, human_error(exc))
 
@@ -880,6 +950,9 @@ def start_rclone_serve(settings: dict[str, str]) -> dict[str, Any]:
             raise AppError(f"端口 {host}:{port} 已被占用，请换一个 rclone HTTP 端口。")
 
         DATA_ROOT.mkdir(parents=True, exist_ok=True)
+        cache_dir = resolve_vfs_cache_dir(settings)
+        ensure_project_cache_dir(cache_dir)
+        cache_dir.mkdir(parents=True, exist_ok=True)
         log_path = DATA_ROOT / "rclone-serve.log"
         serve_log_handle = open(log_path, "ab", buffering=0)
         serve_log_handle.write(
@@ -896,6 +969,8 @@ def start_rclone_serve(settings: dict[str, str]) -> dict[str, Any]:
             "--addr",
             f"{host}:{port}",
             "--read-only",
+            "--cache-dir",
+            str(cache_dir),
             "--vfs-cache-mode",
             settings["vfs_cache_mode"] or "full",
             "--vfs-cache-max-size",
@@ -960,6 +1035,16 @@ def stop_rclone_serve(settings: dict[str, str]) -> dict[str, Any]:
             serve_log_handle.close()
             serve_log_handle = None
     return serve_status(settings)
+
+
+def clear_vfs_cache(settings: dict[str, str]) -> dict[str, Any]:
+    stop_rclone_serve(settings)
+    cache_dir = resolve_vfs_cache_dir(settings)
+    ensure_project_cache_dir(cache_dir)
+    if cache_dir.exists():
+        shutil.rmtree(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    return {"cache_dir": str(cache_dir), "cleared": True}
 
 
 def serve_status(settings: dict[str, str]) -> dict[str, Any]:
@@ -1248,6 +1333,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.handle_scan()
             elif parsed.path == "/api/metadata/refresh":
                 self.handle_metadata_refresh()
+            elif parsed.path == "/api/job/cancel":
+                self.send_json(job_manager.cancel_current())
+            elif parsed.path == "/api/cache/clear":
+                settings = self.state.store.get_settings()
+                self.send_json(clear_vfs_cache(settings))
             elif parsed.path == "/api/serve/start":
                 settings = self.state.store.get_settings()
                 self.send_json(start_rclone_serve(settings))

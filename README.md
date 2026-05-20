@@ -83,6 +83,9 @@ LLM 解析结果会缓存在数据库的 `metadata_json` 中。普通扫描和�
 - rclone serve 日志：`data/rclone-serve.log`
 - 扫描/元数据任务日志：`data/jobs.log`
 - 当前任务快照：`data/job-state.json`
+- rclone VFS 缓存：`data/vfs-cache`
+
+页面中的“清除 VFS 缓存”会先停止 rclone serve，再清空 `data/vfs-cache`。后台任务可以用“终止任务”取消；已开始的外部请求会先结束，新的条目不会继续处理。
 
 ## 说明
 

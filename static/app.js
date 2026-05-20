@@ -4,6 +4,7 @@ const els = {
   startServeBtn: document.querySelector("#startServeBtn"),
   stopServeBtn: document.querySelector("#stopServeBtn"),
   saveBtn: document.querySelector("#saveBtn"),
+  clearCacheBtn: document.querySelector("#clearCacheBtn"),
   scanBtn: document.querySelector("#scanBtn"),
   metadataBtn: document.querySelector("#metadataBtn"),
   llmBtn: document.querySelector("#llmBtn"),
@@ -18,6 +19,7 @@ const els = {
   jobPercent: document.querySelector("#jobPercent"),
   jobProgress: document.querySelector("#jobProgress"),
   jobLog: document.querySelector("#jobLog"),
+  cancelJobBtn: document.querySelector("#cancelJobBtn"),
   videoList: document.querySelector("#videoList"),
   rclonePath: document.querySelector("#rclonePath"),
   configPath: document.querySelector("#configPath"),
@@ -28,6 +30,7 @@ const els = {
   servePort: document.querySelector("#servePort"),
   vfsCacheMaxSize: document.querySelector("#vfsCacheMaxSize"),
   vfsCacheMaxAge: document.querySelector("#vfsCacheMaxAge"),
+  vfsCacheDir: document.querySelector("#vfsCacheDir"),
   bufferSize: document.querySelector("#bufferSize"),
   vfsReadChunkSize: document.querySelector("#vfsReadChunkSize"),
   playerPath: document.querySelector("#playerPath"),
@@ -80,6 +83,7 @@ function formSettings() {
     vfs_cache_mode: "full",
     vfs_cache_max_size: els.vfsCacheMaxSize.value.trim(),
     vfs_cache_max_age: els.vfsCacheMaxAge.value.trim(),
+    vfs_cache_dir: els.vfsCacheDir.value.trim(),
     buffer_size: els.bufferSize.value.trim(),
     vfs_read_chunk_size: els.vfsReadChunkSize.value.trim(),
     player_id: els.playerSelect.value || "browser",
@@ -97,6 +101,7 @@ function fillSettings(settings) {
   els.metadataEnabled.checked = settings.metadata_enabled !== "0";
   els.vfsCacheMaxSize.value = settings.vfs_cache_max_size || "20G";
   els.vfsCacheMaxAge.value = settings.vfs_cache_max_age || "24h";
+  els.vfsCacheDir.value = settings.vfs_cache_dir || "";
   els.bufferSize.value = settings.buffer_size || "64M";
   els.vfsReadChunkSize.value = settings.vfs_read_chunk_size || "64M";
   els.playerPath.value = settings.player_path || "";
@@ -140,6 +145,7 @@ function renderJob(snapshot) {
   if (!job) {
     els.jobPanel.classList.add("hidden");
     setTaskBusy(false);
+    els.cancelJobBtn.disabled = true;
     return;
   }
 
@@ -155,10 +161,13 @@ function renderJob(snapshot) {
       : `${percent}%`;
   els.jobLog.textContent = (job.logs || []).join("\n");
   els.jobLog.scrollTop = els.jobLog.scrollHeight;
-  setTaskBusy(job.status === "running");
+  setTaskBusy(job.status === "running" || job.status === "canceling");
+  els.cancelJobBtn.disabled = job.status !== "running" && job.status !== "canceling";
 
   if (job.status === "error") {
     showMessage(job.message || "任务失败", true);
+  } else if (job.status === "canceled") {
+    showMessage(job.message || "任务已终止");
   } else if (job.status === "done") {
     showMessage(jobSummaryMessage(job));
   }
@@ -683,6 +692,36 @@ async function stopServe() {
   }
 }
 
+async function clearVfsCache() {
+  if (!window.confirm("确定清除 VFS 缓存？正在播放的 rclone 服务会先停止。")) {
+    return;
+  }
+  setBusy(els.clearCacheBtn, true);
+  try {
+    await persistSettings();
+    const result = await api("/api/cache/clear", { method: "POST", body: "{}" });
+    showMessage(`VFS 缓存已清除：${result.cache_dir}`);
+    await refreshServe();
+  } catch (error) {
+    showMessage(error.message, true);
+  } finally {
+    setBusy(els.clearCacheBtn, false);
+  }
+}
+
+async function cancelJob() {
+  if (!window.confirm("确定终止当前后台任务？已开始的请求会先结束。")) {
+    return;
+  }
+  try {
+    const snapshot = await api("/api/job/cancel", { method: "POST", body: "{}" });
+    renderJob(snapshot);
+    pollJobUntilDone().catch((error) => showMessage(error.message, true));
+  } catch (error) {
+    showMessage(error.message, true);
+  }
+}
+
 async function playVideo(id) {
   try {
     await api("/api/settings", {
@@ -727,6 +766,7 @@ els.searchInput.addEventListener("input", () => {
 });
 
 els.saveBtn.addEventListener("click", saveSettings);
+els.clearCacheBtn.addEventListener("click", clearVfsCache);
 els.scanBtn.addEventListener("click", scanVideos);
 els.metadataBtn.addEventListener("click", () => refreshMetadata(false));
 els.llmBtn.addEventListener("click", refreshLlmParse);
@@ -736,6 +776,7 @@ els.metadataBtn.addEventListener("contextmenu", (event) => {
 });
 els.startServeBtn.addEventListener("click", startServe);
 els.stopServeBtn.addEventListener("click", stopServe);
+els.cancelJobBtn.addEventListener("click", cancelJob);
 els.themeBtn.addEventListener("click", toggleTheme);
 
 applyTheme(localStorage.getItem("cloudcinema-theme") || "light");

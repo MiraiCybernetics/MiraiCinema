@@ -73,6 +73,12 @@
           </label>
         </div>
 
+        <label>
+          VFS 缓存目录
+          <input id="vfsCacheDir" autocomplete="off" readonly />
+        </label>
+        <button id="clearCacheBtn" type="button" class="secondary full-button">清除 VFS 缓存</button>
+
         <div class="two-col">
           <label>
             buffer
@@ -117,6 +123,7 @@
           </div>
           <progress id="jobProgress" max="100" value="0"></progress>
           <pre id="jobLog" class="job-log"></pre>
+          <button id="cancelJobBtn" type="button" class="secondary">终止任务</button>
         </section>
         <div id="videoList" class="video-list"></div>
       </section>
