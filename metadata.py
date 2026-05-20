@@ -549,9 +549,14 @@ def score_wikidata(
         for key, label in labels.items()
         if key in {"zh", "zh-cn", "zh-hans", "en", "ja", "ko"}
     )
+    exact_title, partial_title = wikidata_title_match(labels, parsed)
+    if parsed.get("media_type") == "tv" and not exact_title:
+        return 5 if partial_title else 0
     score = 10
-    if title and normalize_title(title) in normalize_title(label_text):
-        score += 20
+    if exact_title:
+        score += 30
+    elif title and normalize_title(title) in normalize_title(label_text):
+        score += 18
     target_year = parsed.get("year")
     entity_year = claim_year(claims, "P577") or claim_year(claims, "P580")
     if target_year and entity_year == target_year:
@@ -559,6 +564,33 @@ def score_wikidata(
     if instance_ids & WIKIDATA_MOVING_IMAGE_QIDS:
         score += 10
     return score
+
+
+def wikidata_title_match(
+    labels: dict[str, Any], parsed: dict[str, Any]
+) -> tuple[bool, bool]:
+    target_titles = unique_strings(
+        [
+            parsed.get("title"),
+            parsed.get("chinese_title"),
+            parsed.get("original_title"),
+        ]
+    )
+    target_norms = [normalize_title(title) for title in target_titles if normalize_title(title)]
+    label_norms = [
+        normalize_title(label.get("value", ""))
+        for key, label in labels.items()
+        if key in {"zh", "zh-cn", "zh-hans", "en", "ja", "ko"}
+    ]
+    label_norms = [title for title in label_norms if title]
+    exact = any(label == target for label in label_norms for target in target_norms)
+    partial = any(
+        target in label or label in target
+        for label in label_norms
+        for target in target_norms
+        if label and target
+    )
+    return exact, partial
 
 
 def is_wikidata_tv_part(
