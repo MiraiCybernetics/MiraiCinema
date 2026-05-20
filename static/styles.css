@@ -2,15 +2,46 @@
   color-scheme: light;
   --bg: #f6f7f9;
   --panel: #ffffff;
+  --control: #ffffff;
+  --soft: #eef2f7;
   --text: #15191f;
   --muted: #68707d;
   --line: #d9dee6;
+  --line-soft: #edf0f4;
   --accent: #1f6feb;
   --accent-dark: #174ea6;
   --ok: #1b7f4c;
   --warn: #9a5a00;
   --danger: #b42318;
+  --message-bg: #eef6ff;
+  --message-border: #b9d6ff;
+  --error-bg: #fff1ef;
+  --error-border: #ffc9c2;
+  --log-bg: #f8fafc;
   --shadow: 0 10px 30px rgba(21, 25, 31, 0.08);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #101419;
+  --panel: #171c22;
+  --control: #11161c;
+  --soft: #202832;
+  --text: #e6edf3;
+  --muted: #98a2af;
+  --line: #303946;
+  --line-soft: #27313d;
+  --accent: #4c8dff;
+  --accent-dark: #2f6fdb;
+  --ok: #58c98d;
+  --warn: #e1a13a;
+  --danger: #ff7b72;
+  --message-bg: #102235;
+  --message-border: #24527e;
+  --error-bg: #351917;
+  --error-border: #7e2e27;
+  --log-bg: #111820;
+  --shadow: 0 10px 30px rgba(0, 0, 0, 0.26);
 }
 
 * {
@@ -49,12 +80,12 @@ button:hover {
 
 button.secondary {
   border-color: var(--line);
-  background: #ffffff;
+  background: var(--control);
   color: var(--text);
 }
 
 button.secondary:hover {
-  background: #eef2f7;
+  background: var(--soft);
 }
 
 button:disabled {
@@ -69,7 +100,7 @@ select {
   border: 1px solid var(--line);
   border-radius: 6px;
   padding: 7px 10px;
-  background: #ffffff;
+  background: var(--control);
   color: var(--text);
 }
 
@@ -87,7 +118,7 @@ select:focus {
   min-height: 76px;
   padding: 18px 28px;
   border-bottom: 1px solid var(--line);
-  background: #ffffff;
+  background: var(--panel);
 }
 
 .topbar h1 {
@@ -198,16 +229,16 @@ label select {
 
 .message {
   margin-bottom: 14px;
-  border: 1px solid #b9d6ff;
+  border: 1px solid var(--message-border);
   border-radius: 6px;
   padding: 10px 12px;
-  background: #eef6ff;
-  color: #174ea6;
+  background: var(--message-bg);
+  color: var(--accent);
 }
 
 .message.error {
-  border-color: #ffc9c2;
-  background: #fff1ef;
+  border-color: var(--error-border);
+  background: var(--error-bg);
   color: var(--danger);
 }
 
@@ -216,7 +247,7 @@ label select {
   border: 1px solid var(--line);
   border-radius: 8px;
   padding: 12px;
-  background: #ffffff;
+  background: var(--panel);
 }
 
 .job-head {
@@ -254,11 +285,11 @@ label select {
   max-height: 190px;
   margin: 12px 0 0;
   overflow: auto;
-  border: 1px solid #edf0f4;
+  border: 1px solid var(--line-soft);
   border-radius: 6px;
   padding: 10px;
-  background: #f8fafc;
-  color: #303741;
+  background: var(--log-bg);
+  color: var(--text);
   font-family: Consolas, "Cascadia Mono", monospace;
   font-size: 12px;
   line-height: 1.5;
@@ -293,7 +324,7 @@ label select {
   border: 1px solid var(--line);
   border-radius: 8px;
   padding: 12px;
-  background: #ffffff;
+  background: var(--panel);
 }
 
 .poster {
@@ -302,7 +333,7 @@ label select {
   object-fit: cover;
   border: 1px solid var(--line);
   border-radius: 6px;
-  background: #eef2f7;
+  background: var(--soft);
 }
 
 .poster-empty {
@@ -363,7 +394,7 @@ label select {
   border: 1px solid var(--line);
   border-radius: 8px;
   padding: 12px;
-  background: #ffffff;
+  background: var(--panel);
 }
 
 .series-header {
@@ -396,7 +427,7 @@ label select {
   border: 1px solid var(--line);
   border-radius: 6px;
   padding: 7px 10px;
-  background: #ffffff;
+  background: var(--control);
   color: var(--text);
   font-size: 13px;
   white-space: nowrap;
@@ -431,7 +462,7 @@ label select {
 }
 
 .episode-row + .episode-row {
-  border-top: 1px solid #edf0f4;
+  border-top: 1px solid var(--line-soft);
 }
 
 .episode-label {

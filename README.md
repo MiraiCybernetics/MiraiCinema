@@ -69,11 +69,14 @@ TMDB_LANGUAGE=zh-CN
 
 扫描和元数据刷新会在后台任务中执行，页面会显示进度条和滚动日志。rclone 枚举远程文件时只能显示“正在扫描”，等 `lsjson` 返回文件列表后才会显示具体文件数量；元数据阶段会逐条显示当前处理的视频。
 
+刷新页面不会停止后台任务，页面会从本地服务恢复当前任务进度。若 Python 服务进程被重启，正在运行的任务会标记为中断，需要重新启动扫描或元数据刷新。
+
 ## 数据文件
 
 - SQLite：`data/cloudcinema.db`
 - rclone serve 日志：`data/rclone-serve.log`
 - 扫描/元数据任务日志：`data/jobs.log`
+- 当前任务快照：`data/job-state.json`
 
 ## 说明
 

@@ -30,6 +30,7 @@ APP_ROOT = Path(__file__).resolve().parent
 STATIC_ROOT = APP_ROOT / "static"
 DATA_ROOT = APP_ROOT / "data"
 DB_PATH = DATA_ROOT / "cloudcinema.db"
+JOB_STATE_PATH = DATA_ROOT / "job-state.json"
 
 VIDEO_EXTENSIONS = {
     ".3g2",
@@ -78,7 +79,8 @@ serve_log_handle: Any = None
 class JobManager:
     def __init__(self) -> None:
         self.lock = threading.RLock()
-        self.current: dict[str, Any] | None = None
+        self.state_path = JOB_STATE_PATH
+        self.current: dict[str, Any] | None = self._load_state()
 
     def start(self, kind: str, title: str) -> dict[str, Any]:
         with self.lock:
@@ -96,6 +98,7 @@ class JobManager:
                 "percent": 0,
                 "summary": {},
                 "logs": [],
+                "owner_pid": os.getpid(),
                 "started_at": datetime.now(timezone.utc).isoformat(),
                 "finished_at": "",
             }
@@ -135,6 +138,8 @@ class JobManager:
                 job["summary"].update(summary)
             if log:
                 self._append_log(job, log)
+            else:
+                self._save_state_locked()
 
     def finish(self, job_id: str, message: str, summary: dict[str, Any]) -> None:
         with self.lock:
@@ -190,6 +195,34 @@ class JobManager:
         DATA_ROOT.mkdir(parents=True, exist_ok=True)
         with open(DATA_ROOT / "jobs.log", "a", encoding="utf-8") as handle:
             handle.write(line + "\n")
+        self._save_state_locked()
+
+    def _load_state(self) -> dict[str, Any] | None:
+        try:
+            if not self.state_path.exists():
+                return None
+            state = json.loads(self.state_path.read_text(encoding="utf-8"))
+            if not isinstance(state, dict):
+                return None
+            if state.get("status") == "running" and state.get("owner_pid") != os.getpid():
+                state = dict(state)
+                state["status"] = "error"
+                state["phase"] = "interrupted"
+                state["message"] = "服务进程已重启，之前的后台任务已中断。"
+                state["finished_at"] = datetime.now(timezone.utc).isoformat()
+                state.setdefault("logs", []).append(
+                    f"[{datetime.now().strftime('%H:%M:%S')}] 服务进程已重启，任务中断"
+                )
+            return state
+        except (OSError, json.JSONDecodeError):
+            return None
+
+    def _save_state_locked(self) -> None:
+        DATA_ROOT.mkdir(parents=True, exist_ok=True)
+        temp_path = self.state_path.with_suffix(".tmp")
+        payload = json.dumps(self.current, ensure_ascii=False, indent=2)
+        temp_path.write_text(payload, encoding="utf-8")
+        temp_path.replace(self.state_path)
 
 
 job_manager = JobManager()

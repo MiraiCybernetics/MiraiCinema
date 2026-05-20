@@ -1,5 +1,6 @@
 const els = {
   statusText: document.querySelector("#statusText"),
+  themeBtn: document.querySelector("#themeBtn"),
   startServeBtn: document.querySelector("#startServeBtn"),
   stopServeBtn: document.querySelector("#stopServeBtn"),
   saveBtn: document.querySelector("#saveBtn"),
@@ -36,8 +37,20 @@ let state = {
   players: [],
   videos: [],
   total: 0,
-  jobTimer: 0,
+  jobPolling: false,
 };
+
+function applyTheme(theme) {
+  const nextTheme = theme === "dark" ? "dark" : "light";
+  document.documentElement.dataset.theme = nextTheme;
+  localStorage.setItem("cloudcinema-theme", nextTheme);
+  els.themeBtn.textContent = nextTheme === "dark" ? "日间" : "夜间";
+}
+
+function toggleTheme() {
+  const current = document.documentElement.dataset.theme || "light";
+  applyTheme(current === "dark" ? "light" : "dark");
+}
 
 async function api(path, options = {}) {
   const response = await fetch(path, {
@@ -159,16 +172,27 @@ function jobSummaryMessage(job) {
 }
 
 async function pollJobUntilDone() {
-  clearTimeout(state.jobTimer);
-  const snapshot = await api("/api/job/status");
-  renderJob(snapshot);
-  if (snapshot.running) {
-    state.jobTimer = window.setTimeout(() => {
-      pollJobUntilDone().catch((error) => showMessage(error.message, true));
-    }, 1000);
+  if (state.jobPolling) {
     return;
   }
-  await loadVideos();
+  state.jobPolling = true;
+  try {
+    while (true) {
+      const snapshot = await api("/api/job/status");
+      renderJob(snapshot);
+      if (!snapshot.running) {
+        await loadVideos();
+        return;
+      }
+      await sleep(1000);
+    }
+  } finally {
+    state.jobPolling = false;
+  }
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
 function formatBytes(value) {
@@ -652,5 +676,7 @@ els.metadataBtn.addEventListener("contextmenu", (event) => {
 });
 els.startServeBtn.addEventListener("click", startServe);
 els.stopServeBtn.addEventListener("click", stopServe);
+els.themeBtn.addEventListener("click", toggleTheme);
 
+applyTheme(localStorage.getItem("cloudcinema-theme") || "light");
 loadInitial().catch((error) => showMessage(error.message, true));
