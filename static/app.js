@@ -145,8 +145,12 @@ function setTaskBusy(busy) {
 
 function updateMetadataButtons(forceDisabled = false) {
   const useLlm = els.fullLlmParse.checked;
+  if (useLlm) {
+    els.fullMetadataLookup.checked = true;
+  }
   const useMetadata = els.fullMetadataLookup.checked;
   const disabled = forceDisabled || (!useLlm && !useMetadata);
+  els.fullMetadataLookup.disabled = forceDisabled || useLlm;
   els.metadataBtn.disabled = disabled;
   els.metadataFullBtn.disabled = disabled;
   els.metadataBtn.textContent = "刷新元数据";

@@ -1450,7 +1450,11 @@ class Handler(BaseHTTPRequestHandler):
         else:
             settings = self.state.store.get_settings()
         force_llm_parse = bool(payload.get("force_llm_parse"))
-        lookup_metadata = payload.get("refresh_metadata_lookup", True) is not False
+        lookup_metadata = (
+            True
+            if force_llm_parse
+            else payload.get("refresh_metadata_lookup", True) is not False
+        )
         force_metadata = bool(payload.get("force_metadata"))
         title = metadata_job_title(force_metadata)
         snapshot = job_manager.start("metadata", title)
