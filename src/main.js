@@ -188,7 +188,6 @@ async function saveSettings() {
     fillSettings(settings);
     els.settingsState.textContent = "配置已保存";
     runtimePrepared = false;
-    preparePlaybackRuntime({ force: true }).catch(() => {});
   } catch (error) {
     els.settingsState.textContent = error.message || String(error);
   } finally {
@@ -1384,7 +1383,4 @@ window.setTimeout(() => {
     .catch(() => {});
 }, 0);
 window.setTimeout(refreshStatus, 160);
-window.setTimeout(() => {
-  preparePlaybackRuntime().catch(() => {});
-}, 1200);
 resetPlayerStateUi();
