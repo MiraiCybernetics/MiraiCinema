@@ -8,7 +8,8 @@ use std::{
     fs,
     path::{Component, Path, PathBuf},
     sync::{Mutex, OnceLock},
-    time::{SystemTime, UNIX_EPOCH},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri_plugin_log::{Target, TargetKind};
 
@@ -16,12 +17,14 @@ use tauri_plugin_log::{Target, TargetKind};
 use windows::{
     core::{w, PCWSTR},
     Win32::{
-        Foundation::HWND,
+        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, MoveWindow, SetWindowPos, ShowWindow, HWND_TOP,
-            SWP_NOACTIVATE, SWP_NOOWNERZORDER, SW_HIDE, SW_SHOWNA, WINDOW_EX_STYLE, WS_CHILD,
-            WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_VISIBLE,
+            CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, KillTimer, MoveWindow,
+            SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_WNDPROC, HWND_TOP,
+            SWP_NOACTIVATE, SWP_NOOWNERZORDER, SW_HIDE, SW_SHOWNA, WINDOW_EX_STYLE, WM_CONTEXTMENU,
+            WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
+            WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_VISIBLE,
         },
     },
 };
@@ -53,7 +56,7 @@ struct VideoList {
     items: Vec<VideoItem>,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 struct AppSettings {
     config_path: String,
@@ -72,7 +75,7 @@ struct AppSettings {
     vfs_cache_max_age: String,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct ScanResult {
     remote_path: String,
     scanned: usize,
@@ -80,6 +83,30 @@ struct ScanResult {
     skipped: usize,
     removed: usize,
     truncated: bool,
+}
+
+#[derive(Clone, Serialize)]
+struct ScanJob {
+    id: String,
+    kind: String,
+    title: String,
+    status: String,
+    phase: String,
+    message: String,
+    done: usize,
+    total: usize,
+    percent: usize,
+    summary: Option<ScanResult>,
+    logs: Vec<String>,
+    started_at: String,
+    finished_at: String,
+    bridge_task_id: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ScanJobSnapshot {
+    running: bool,
+    job: Option<ScanJob>,
 }
 
 #[derive(Serialize)]
@@ -153,6 +180,24 @@ struct RcloneListResponse {
 }
 
 #[derive(Deserialize)]
+struct RcloneListTaskStartResponse {
+    task_id: String,
+}
+
+#[derive(Deserialize)]
+struct RcloneListTaskProgressResponse {
+    status: String,
+    #[serde(default)]
+    discovered: usize,
+    #[serde(default)]
+    matched: usize,
+    #[serde(default)]
+    truncated: bool,
+    #[serde(default)]
+    error: String,
+}
+
+#[derive(Deserialize)]
 struct RcloneListItem {
     remote: String,
     size: i64,
@@ -215,6 +260,11 @@ const SETTING_KEYS: &[&str] = &[
 const DEFAULT_VFS_CACHE_DIR: &str = "vfs-cache";
 
 type BridgeListJson = unsafe extern "C" fn(*const c_char, *const c_char, c_int) -> *mut c_char;
+type BridgeStartListTaskJson =
+    unsafe extern "C" fn(*const c_char, *const c_char, c_int) -> *mut c_char;
+type BridgeListTaskProgressJson = unsafe extern "C" fn(*const c_char) -> *mut c_char;
+type BridgeListTaskResultJson = unsafe extern "C" fn(*const c_char) -> *mut c_char;
+type BridgeCancelListTaskJson = unsafe extern "C" fn(*const c_char) -> *mut c_char;
 type BridgeStartStreamServer = unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_char;
 type BridgeResetJson = unsafe extern "C" fn() -> *mut c_char;
 type BridgeTransferStatsJson = unsafe extern "C" fn() -> *mut c_char;
@@ -231,8 +281,13 @@ type MpvErrorString = unsafe extern "C" fn(c_int) -> *const c_char;
 
 static RCLONE_BRIDGE: OnceLock<Mutex<Option<RcloneBridgeRuntime>>> = OnceLock::new();
 static MPV_PLAYER: OnceLock<Mutex<Option<MpvPlayer>>> = OnceLock::new();
+static SCAN_JOB: OnceLock<Mutex<Option<ScanJob>>> = OnceLock::new();
+#[cfg(windows)]
+static APP_WEBVIEW_WINDOW: OnceLock<Mutex<Option<tauri::WebviewWindow>>> = OnceLock::new();
 #[cfg(windows)]
 static PLAYBACK_SURFACE: OnceLock<Mutex<Option<PlaybackSurface>>> = OnceLock::new();
+#[cfg(windows)]
+static SURFACE_INPUT: OnceLock<Mutex<SurfaceInputState>> = OnceLock::new();
 
 #[tauri::command]
 async fn desktop_status() -> Result<DesktopStatus, String> {
@@ -456,7 +511,283 @@ fn scan_videos_blocking(settings: AppSettings) -> Result<ScanResult, String> {
     }
     let listing: RcloneListResponse =
         serde_json::from_value(value).map_err(|error| error.to_string())?;
-    replace_scanned_videos(&conn, &settings.remote_path, listing).map_err(|error| error.to_string())
+    replace_scanned_videos(&conn, &settings.remote_path, listing)
+}
+
+#[tauri::command]
+fn start_scan_videos(settings: AppSettings) -> Result<ScanJobSnapshot, String> {
+    let job_id = scan_marker();
+    let job = ScanJob {
+        id: job_id.clone(),
+        kind: "scan".to_string(),
+        title: "扫描视频".to_string(),
+        status: "running".to_string(),
+        phase: "starting".to_string(),
+        message: "扫描任务已启动".to_string(),
+        done: 0,
+        total: 0,
+        percent: 0,
+        summary: None,
+        logs: vec!["扫描任务已启动".to_string()],
+        started_at: job_id.clone(),
+        finished_at: String::new(),
+        bridge_task_id: None,
+    };
+    {
+        let mut guard = scan_job_lock()?;
+        if guard
+            .as_ref()
+            .is_some_and(|current| matches!(current.status.as_str(), "running" | "canceling"))
+        {
+            return Err("已有扫描任务正在运行，请等待完成。".to_string());
+        }
+        *guard = Some(job);
+    }
+
+    let worker_id = job_id.clone();
+    tauri::async_runtime::spawn_blocking(move || run_scan_job(worker_id, settings));
+    scan_job_status()
+}
+
+#[tauri::command]
+fn scan_job_status() -> Result<ScanJobSnapshot, String> {
+    let guard = scan_job_lock()?;
+    Ok(snapshot_from_job(guard.as_ref()))
+}
+
+#[tauri::command]
+fn cancel_scan_job() -> Result<ScanJobSnapshot, String> {
+    let bridge_task_id = {
+        let mut guard = scan_job_lock()?;
+        if let Some(job) = guard.as_mut() {
+            if matches!(job.status.as_str(), "running" | "canceling") {
+                job.status = "canceled".to_string();
+                job.phase = "canceled".to_string();
+                job.message = "扫描任务已终止".to_string();
+                job.finished_at = scan_marker();
+                append_scan_log(job, "用户请求终止扫描");
+                job.bridge_task_id.clone()
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(task_id) = bridge_task_id {
+        let _ = cancel_rclone_list_task(&task_id);
+    }
+    scan_job_status()
+}
+
+fn run_scan_job(job_id: String, settings: AppSettings) {
+    let result = scan_videos_job_blocking(&job_id, settings);
+    match result {
+        Ok(summary) => {
+            let _ = update_scan_job(&job_id, |job| {
+                if job.status == "canceled" {
+                    return;
+                }
+                if job.status == "canceling" {
+                    job.status = "canceled".to_string();
+                    job.phase = "canceled".to_string();
+                    job.message = "扫描任务已终止".to_string();
+                    job.finished_at = scan_marker();
+                    append_scan_log(job, "扫描任务已终止");
+                } else {
+                    job.status = "done".to_string();
+                    job.phase = "done".to_string();
+                    job.message = "扫描任务完成".to_string();
+                    job.done = job.total;
+                    job.percent = 100;
+                    job.summary = Some(summary);
+                    job.finished_at = scan_marker();
+                    append_scan_log(job, "扫描任务完成");
+                }
+            });
+        }
+        Err(error) if error == "scan canceled" => {
+            let _ = update_scan_job(&job_id, |job| {
+                if job.status == "canceled" {
+                    return;
+                }
+                job.status = "canceled".to_string();
+                job.phase = "canceled".to_string();
+                job.message = "扫描任务已终止".to_string();
+                job.finished_at = scan_marker();
+                append_scan_log(job, "扫描任务已终止");
+            });
+        }
+        Err(error) => {
+            let _ = update_scan_job(&job_id, |job| {
+                if job.status == "canceled" {
+                    return;
+                }
+                job.status = "error".to_string();
+                job.phase = "error".to_string();
+                job.message = error.clone();
+                job.finished_at = scan_marker();
+                append_scan_log(job, &format!("失败：{error}"));
+            });
+        }
+    }
+}
+
+fn scan_videos_job_blocking(job_id: &str, settings: AppSettings) -> Result<ScanResult, String> {
+    let conn = open_database()?;
+    save_settings_to_db(&conn, &settings).map_err(|error| error.to_string())?;
+    if settings.remote_path.trim().is_empty() {
+        return Err("remote path is required".to_string());
+    }
+    ensure_scan_not_canceled(job_id)?;
+    update_scan_job(job_id, |job| {
+        job.phase = "rclone".to_string();
+        job.message = format!("正在调用 rclone 扫描：{}", settings.remote_path);
+        append_scan_log(job, &format!("rclone list {}", settings.remote_path));
+    })?;
+
+    let bridge_path = find_rclone_bridge(&project_dir()).ok_or_else(|| {
+        "rclone_bridge.dll was not found. Run scripts/build-rclone-bridge.ps1.".to_string()
+    })?;
+    let config_path =
+        CString::new(settings.config_path.clone()).map_err(|error| error.to_string())?;
+    let remote_path =
+        CString::new(settings.remote_path.clone()).map_err(|error| error.to_string())?;
+    let task_id = start_rclone_list_task(
+        &bridge_path,
+        config_path.as_ptr(),
+        remote_path.as_ptr(),
+        10000,
+    )?;
+    update_scan_job(job_id, |job| {
+        job.bridge_task_id = Some(task_id.clone());
+    })?;
+    loop {
+        ensure_scan_not_canceled(job_id)?;
+        let progress = rclone_list_task_progress(&task_id)?;
+        update_scan_job(job_id, |job| {
+            if job.status == "canceled" {
+                return;
+            }
+            job.phase = "rclone".to_string();
+            job.done = progress.discovered;
+            job.total = 0;
+            job.percent = 0;
+            let truncated = if progress.truncated {
+                "，结果已截断"
+            } else {
+                ""
+            };
+            job.message = format!(
+                "rclone 正在扫描，已发现 {} 个文件，已接收 {} 项{}",
+                progress.discovered, progress.matched, truncated
+            );
+        })?;
+        match progress.status.as_str() {
+            "done" => break,
+            "error" => {
+                return Err(if progress.error.is_empty() {
+                    "rclone scan failed".to_string()
+                } else {
+                    progress.error
+                });
+            }
+            "canceled" | "canceling" => return Err("scan canceled".to_string()),
+            _ => thread::sleep(Duration::from_millis(300)),
+        }
+    }
+    let raw = rclone_list_task_result(&task_id)?;
+    ensure_scan_not_canceled(job_id)?;
+    let value: serde_json::Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+    if let Some(error) = value.get("error").and_then(serde_json::Value::as_str) {
+        return Err(error.to_string());
+    }
+    let listing: RcloneListResponse =
+        serde_json::from_value(value).map_err(|error| error.to_string())?;
+    update_scan_job(job_id, |job| {
+        job.phase = "index".to_string();
+        job.message = format!("rclone 返回 {} 个文件，正在写入 SQLite", listing.count);
+        job.done = 0;
+        job.total = listing.count;
+        job.percent = 0;
+        append_scan_log(job, &format!("rclone 返回 {} 个文件", listing.count));
+    })?;
+    replace_scanned_videos_with_progress(
+        &conn,
+        &settings.remote_path,
+        listing,
+        || is_scan_canceled(job_id),
+        |done, total| {
+            let _ = update_scan_job(job_id, |job| {
+                job.phase = "index".to_string();
+                job.message = format!("正在更新视频索引 {done}/{total}");
+                job.done = done;
+                job.total = total;
+                job.percent = percent(done, total);
+            });
+        },
+    )
+}
+
+fn scan_job_lock() -> Result<std::sync::MutexGuard<'static, Option<ScanJob>>, String> {
+    SCAN_JOB
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .map_err(|_| "scan job lock was poisoned".to_string())
+}
+
+fn snapshot_from_job(job: Option<&ScanJob>) -> ScanJobSnapshot {
+    ScanJobSnapshot {
+        running: job
+            .is_some_and(|current| matches!(current.status.as_str(), "running" | "canceling")),
+        job: job.cloned(),
+    }
+}
+
+fn update_scan_job<F>(job_id: &str, update: F) -> Result<(), String>
+where
+    F: FnOnce(&mut ScanJob),
+{
+    let mut guard = scan_job_lock()?;
+    if let Some(job) = guard.as_mut().filter(|job| job.id == job_id) {
+        update(job);
+    }
+    Ok(())
+}
+
+fn is_scan_canceled(job_id: &str) -> bool {
+    scan_job_lock()
+        .ok()
+        .and_then(|guard| {
+            guard.as_ref().map(|job| {
+                job.id == job_id && matches!(job.status.as_str(), "canceling" | "canceled")
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn ensure_scan_not_canceled(job_id: &str) -> Result<(), String> {
+    if is_scan_canceled(job_id) {
+        Err("scan canceled".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+fn append_scan_log(job: &mut ScanJob, message: &str) {
+    job.logs.push(message.to_string());
+    if job.logs.len() > 300 {
+        let extra = job.logs.len() - 300;
+        job.logs.drain(0..extra);
+    }
+}
+
+fn percent(done: usize, total: usize) -> usize {
+    if total == 0 {
+        0
+    } else {
+        ((done.saturating_mul(100)) / total).min(100)
+    }
 }
 
 #[tauri::command]
@@ -581,10 +912,7 @@ fn player_seek(seconds: f64) -> Result<PlayerCommandResult, String> {
     if !seconds.is_finite() {
         return Err("seek seconds must be finite".to_string());
     }
-    let seconds = format!("{seconds:.3}");
-    with_current_mpv_player(|player| {
-        player.run_command(&["seek", seconds.as_str(), "relative+exact"])
-    })?;
+    seek_current_player(seconds)?;
     Ok(PlayerCommandResult {
         status: "seeked".to_string(),
     })
@@ -600,6 +928,17 @@ fn player_set_volume(volume: f64) -> Result<PlayerCommandResult, String> {
     with_current_mpv_player(|player| player.run_command(&["set", "volume", volume.as_str()]))?;
     Ok(PlayerCommandResult {
         status: "volume_changed".to_string(),
+    })
+}
+
+#[tauri::command]
+fn player_set_speed(speed: f64) -> Result<PlayerCommandResult, String> {
+    if !speed.is_finite() {
+        return Err("speed must be finite".to_string());
+    }
+    set_current_player_speed(speed)?;
+    Ok(PlayerCommandResult {
+        status: "speed_changed".to_string(),
     })
 }
 
@@ -711,6 +1050,17 @@ fn player_set_fullscreen(
         .map_err(|error| error.to_string())?;
     Ok(PlayerCommandResult {
         status: if fullscreen { "fullscreen" } else { "windowed" }.to_string(),
+    })
+}
+
+#[tauri::command]
+fn toggle_window_fullscreen(window: tauri::Window) -> Result<PlayerCommandResult, String> {
+    let fullscreen = window.is_fullscreen().map_err(|error| error.to_string())?;
+    window
+        .set_fullscreen(!fullscreen)
+        .map_err(|error| error.to_string())?;
+    Ok(PlayerCommandResult {
+        status: "fullscreen_toggled".to_string(),
     })
 }
 
@@ -909,7 +1259,7 @@ fn setting_value(conn: &Connection, key: &str) -> rusqlite::Result<Option<String
 
 fn save_settings_to_db(conn: &Connection, settings: &AppSettings) -> rusqlite::Result<()> {
     for (key, value) in [
-        ("config_path", settings.config_path.trim()),
+        ("config_path", unquote_setting(settings.config_path.trim())),
         ("remote_path", settings.remote_path.trim()),
         ("llm_api_key", settings.llm_api_key.trim()),
         ("llm_base_url", settings.llm_base_url.trim()),
@@ -941,6 +1291,19 @@ fn saved_setting_value(key: &str, value: &str) -> String {
         "vfs_cache_dir" => relative_runtime_setting_value(value, DEFAULT_VFS_CACHE_DIR),
         _ => value.trim().to_string(),
     }
+}
+
+fn unquote_setting(value: &str) -> &str {
+    let value = value.trim();
+    if value.len() >= 2 {
+        let bytes = value.as_bytes();
+        let first = bytes[0];
+        let last = bytes[bytes.len() - 1];
+        if (first == b'"' && last == b'"') || (first == b'\'' && last == b'\'') {
+            return value[1..value.len() - 1].trim();
+        }
+    }
+    value
 }
 
 #[derive(Default)]
@@ -1119,11 +1482,33 @@ fn replace_scanned_videos(
     conn: &Connection,
     remote_path: &str,
     listing: RcloneListResponse,
-) -> rusqlite::Result<ScanResult> {
+) -> Result<ScanResult, String> {
+    replace_scanned_videos_with_progress(conn, remote_path, listing, || false, |_, _| {})
+}
+
+fn replace_scanned_videos_with_progress<C, P>(
+    conn: &Connection,
+    remote_path: &str,
+    listing: RcloneListResponse,
+    canceled: C,
+    mut progress: P,
+) -> Result<ScanResult, String>
+where
+    C: Fn() -> bool,
+    P: FnMut(usize, usize),
+{
     let scanned_at = scan_marker();
     let mut indexed = 0;
     let mut skipped = 0;
-    for item in listing.items {
+    let total = listing.count;
+    for (index, item) in listing.items.into_iter().enumerate() {
+        if canceled() {
+            return Err("scan canceled".to_string());
+        }
+        let done = index + 1;
+        if done == 1 || done % 50 == 0 || done == total {
+            progress(done, total);
+        }
         if !is_video_path(&item.remote) {
             skipped += 1;
             continue;
@@ -1150,16 +1535,19 @@ fn replace_scanned_videos(
                 item.mod_time,
                 &scanned_at,
             ),
-        )?;
+        )
+        .map_err(|error| error.to_string())?;
         indexed += 1;
     }
+    progress(total, total);
     let removed = if listing.truncated {
         0
     } else {
         conn.execute(
             "DELETE FROM videos WHERE remote_path = ? AND scanned_at <> ?",
             (remote_path, &scanned_at),
-        )?
+        )
+        .map_err(|error| error.to_string())?
     };
     Ok(ScanResult {
         remote_path: remote_path.to_string(),
@@ -1304,16 +1692,37 @@ fn find_libmpv(project_dir: &Path) -> Option<PathBuf> {
 struct PlaybackSurface {
     hwnd: isize,
     parent: isize,
+    old_wndproc: isize,
 }
 
 #[cfg(windows)]
 impl Drop for PlaybackSurface {
     fn drop(&mut self) {
         unsafe {
+            if self.old_wndproc != 0 {
+                let _ = SetWindowLongPtrW(
+                    HWND(self.hwnd as *mut c_void),
+                    GWLP_WNDPROC,
+                    self.old_wndproc,
+                );
+            }
             let _ = DestroyWindow(HWND(self.hwnd as *mut c_void));
         }
     }
 }
+
+#[cfg(windows)]
+#[derive(Default)]
+struct SurfaceInputState {
+    right_hold_started: Option<Instant>,
+    left_hold_active: bool,
+    last_left_click: Option<Instant>,
+}
+
+#[cfg(windows)]
+const SURFACE_SPEED_TIMER: usize = 1;
+#[cfg(windows)]
+const SURFACE_REWIND_TIMER: usize = 2;
 
 #[cfg(windows)]
 fn set_playback_surface(parent: isize, bounds: PlayerSurfaceBounds) -> Result<(), String> {
@@ -1329,7 +1738,12 @@ fn set_playback_surface(parent: isize, bounds: PlayerSurfaceBounds) -> Result<()
     if recreate {
         *guard = None;
         let hwnd = create_playback_surface(parent)?;
-        *guard = Some(PlaybackSurface { hwnd, parent });
+        let old_wndproc = install_surface_wndproc(hwnd);
+        *guard = Some(PlaybackSurface {
+            hwnd,
+            parent,
+            old_wndproc,
+        });
     }
 
     let surface = guard
@@ -1360,6 +1774,143 @@ fn create_playback_surface(parent: isize) -> Result<isize, String> {
         .map_err(|error| error.to_string())?
     };
     Ok(hwnd.0 as isize)
+}
+
+#[cfg(windows)]
+fn install_surface_wndproc(hwnd: isize) -> isize {
+    unsafe {
+        SetWindowLongPtrW(
+            HWND(hwnd as *mut c_void),
+            GWLP_WNDPROC,
+            surface_wndproc as *const () as isize,
+        )
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn surface_wndproc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_RBUTTONDOWN => {
+            if let Ok(mut state) = SURFACE_INPUT
+                .get_or_init(|| Mutex::new(SurfaceInputState::default()))
+                .lock()
+            {
+                state.right_hold_started = Some(Instant::now());
+            }
+            let _ = SetTimer(Some(hwnd), SURFACE_SPEED_TIMER, 40, None);
+            return LRESULT(0);
+        }
+        WM_RBUTTONUP => {
+            let _ = KillTimer(Some(hwnd), SURFACE_SPEED_TIMER);
+            if let Ok(mut state) = SURFACE_INPUT
+                .get_or_init(|| Mutex::new(SurfaceInputState::default()))
+                .lock()
+            {
+                state.right_hold_started = None;
+            }
+            let _ = set_current_player_speed(1.0);
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN => {
+            let now = Instant::now();
+            let double_click = SURFACE_INPUT
+                .get_or_init(|| Mutex::new(SurfaceInputState::default()))
+                .lock()
+                .ok()
+                .and_then(|mut state| {
+                    let double_click = state
+                        .last_left_click
+                        .is_some_and(|last| now.duration_since(last) <= Duration::from_millis(360));
+                    state.last_left_click = Some(now);
+                    state.left_hold_active = !double_click;
+                    Some(double_click)
+                })
+                .unwrap_or(false);
+            if double_click {
+                let _ = KillTimer(Some(hwnd), SURFACE_REWIND_TIMER);
+                let _ = toggle_app_window_fullscreen();
+                return LRESULT(0);
+            }
+            let _ = SetTimer(Some(hwnd), SURFACE_REWIND_TIMER, 250, None);
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            let _ = KillTimer(Some(hwnd), SURFACE_REWIND_TIMER);
+            if let Ok(mut state) = SURFACE_INPUT
+                .get_or_init(|| Mutex::new(SurfaceInputState::default()))
+                .lock()
+            {
+                state.left_hold_active = false;
+            }
+            return LRESULT(0);
+        }
+        WM_TIMER => {
+            if wparam.0 == SURFACE_SPEED_TIMER {
+                let speed = SURFACE_INPUT
+                    .get_or_init(|| Mutex::new(SurfaceInputState::default()))
+                    .lock()
+                    .ok()
+                    .and_then(|state| state.right_hold_started)
+                    .map(|started| {
+                        let elapsed = started.elapsed().as_secs_f64();
+                        (1.0 + (elapsed / 1.8) * 2.0).clamp(1.0, 3.0)
+                    })
+                    .unwrap_or(1.0);
+                let _ = set_current_player_speed(speed);
+                return LRESULT(0);
+            }
+            if wparam.0 == SURFACE_REWIND_TIMER {
+                let active = SURFACE_INPUT
+                    .get_or_init(|| Mutex::new(SurfaceInputState::default()))
+                    .lock()
+                    .map(|state| state.left_hold_active)
+                    .unwrap_or(false);
+                if active {
+                    let _ = seek_current_player(-1.0);
+                }
+                return LRESULT(0);
+            }
+        }
+        WM_CONTEXTMENU => return LRESULT(0),
+        WM_LBUTTONDBLCLK => return LRESULT(0),
+        _ => {}
+    }
+
+    call_old_surface_wndproc(hwnd, message, wparam, lparam)
+}
+
+#[cfg(windows)]
+fn call_old_surface_wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let old = PLAYBACK_SURFACE
+        .get()
+        .and_then(|lock| lock.lock().ok())
+        .and_then(|guard| guard.as_ref().map(|surface| surface.old_wndproc))
+        .unwrap_or(0);
+    if old == 0 {
+        unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+    } else {
+        let proc: WNDPROC = unsafe { std::mem::transmute(old) };
+        unsafe { CallWindowProcW(proc, hwnd, message, wparam, lparam) }
+    }
+}
+
+#[cfg(windows)]
+fn toggle_app_window_fullscreen() -> Result<(), String> {
+    let window = APP_WEBVIEW_WINDOW
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .map_err(|_| "app window lock was poisoned".to_string())?
+        .clone()
+        .ok_or_else(|| "app window was not captured".to_string())?;
+    let fullscreen = window.is_fullscreen().map_err(|error| error.to_string())?;
+    window
+        .set_fullscreen(!fullscreen)
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(windows)]
@@ -1482,6 +2033,19 @@ where
         .as_mut()
         .ok_or_else(|| "no active playback".to_string())?;
     action(player)
+}
+
+fn seek_current_player(seconds: f64) -> Result<(), String> {
+    let seconds = format!("{seconds:.3}");
+    with_current_mpv_player(|player| {
+        player.run_command(&["seek", seconds.as_str(), "relative+exact"])
+    })
+}
+
+fn set_current_player_speed(speed: f64) -> Result<(), String> {
+    let speed = speed.clamp(0.1, 3.0);
+    let speed = format!("{speed:.3}");
+    with_current_mpv_player(|player| player.run_command(&["set", "speed", speed.as_str()]))
 }
 
 impl PlayerState {
@@ -1826,6 +2390,65 @@ fn call_rclone_start_stream_server(
     })
 }
 
+fn start_rclone_list_task(
+    bridge_path: &Path,
+    config_path: *const c_char,
+    remote_path: *const c_char,
+    limit: i32,
+) -> Result<String, String> {
+    let raw = with_rclone_bridge(bridge_path, |bridge| unsafe {
+        bridge.call_start_list_task(config_path, remote_path, limit)
+    })?;
+    let value: serde_json::Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+    if let Some(error) = value.get("error").and_then(serde_json::Value::as_str) {
+        return Err(error.to_string());
+    }
+    let response: RcloneListTaskStartResponse =
+        serde_json::from_value(value).map_err(|error| error.to_string())?;
+    if response.task_id.trim().is_empty() {
+        Err("rclone list task did not return a task id".to_string())
+    } else {
+        Ok(response.task_id)
+    }
+}
+
+fn rclone_list_task_progress(task_id: &str) -> Result<RcloneListTaskProgressResponse, String> {
+    let bridge_path = find_rclone_bridge(&project_dir()).ok_or_else(|| {
+        "rclone_bridge.dll was not found. Run scripts/build-rclone-bridge.ps1.".to_string()
+    })?;
+    let raw = with_rclone_bridge(&bridge_path, |bridge| unsafe {
+        bridge.call_list_task_progress(task_id)
+    })?;
+    let value: serde_json::Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+    if let Some(error) = value.get("error").and_then(serde_json::Value::as_str) {
+        return Err(error.to_string());
+    }
+    serde_json::from_value(value).map_err(|error| error.to_string())
+}
+
+fn rclone_list_task_result(task_id: &str) -> Result<String, String> {
+    let bridge_path = find_rclone_bridge(&project_dir()).ok_or_else(|| {
+        "rclone_bridge.dll was not found. Run scripts/build-rclone-bridge.ps1.".to_string()
+    })?;
+    with_rclone_bridge(&bridge_path, |bridge| unsafe {
+        bridge.call_list_task_result(task_id)
+    })
+}
+
+fn cancel_rclone_list_task(task_id: &str) -> Result<(), String> {
+    let bridge_path = find_rclone_bridge(&project_dir()).ok_or_else(|| {
+        "rclone_bridge.dll was not found. Run scripts/build-rclone-bridge.ps1.".to_string()
+    })?;
+    let raw = with_rclone_bridge(&bridge_path, |bridge| unsafe {
+        bridge.call_cancel_list_task(task_id)
+    })?;
+    let value: serde_json::Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+    if let Some(error) = value.get("error").and_then(serde_json::Value::as_str) {
+        return Err(error.to_string());
+    }
+    Ok(())
+}
+
 fn call_rclone_reset(bridge_path: &Path) -> Result<String, String> {
     with_rclone_bridge(bridge_path, |bridge| unsafe { bridge.call_reset() })
 }
@@ -1879,6 +2502,10 @@ struct RcloneBridgeRuntime {
     path: PathBuf,
     _library: Library,
     list_json: BridgeListJson,
+    start_list_task: BridgeStartListTaskJson,
+    list_task_progress: BridgeListTaskProgressJson,
+    list_task_result: BridgeListTaskResultJson,
+    cancel_list_task: BridgeCancelListTaskJson,
     start_stream_server: BridgeStartStreamServer,
     reset_json: BridgeResetJson,
     transfer_stats_json: BridgeTransferStatsJson,
@@ -1892,6 +2519,18 @@ impl RcloneBridgeRuntime {
         let library = Library::new(&path).map_err(|error| error.to_string())?;
         let list_json = *library
             .get::<BridgeListJson>(b"MiraiRcloneListJson\0")
+            .map_err(|error| error.to_string())?;
+        let start_list_task = *library
+            .get::<BridgeStartListTaskJson>(b"MiraiRcloneStartListTaskJson\0")
+            .map_err(|error| error.to_string())?;
+        let list_task_progress = *library
+            .get::<BridgeListTaskProgressJson>(b"MiraiRcloneListTaskProgressJson\0")
+            .map_err(|error| error.to_string())?;
+        let list_task_result = *library
+            .get::<BridgeListTaskResultJson>(b"MiraiRcloneListTaskResultJson\0")
+            .map_err(|error| error.to_string())?;
+        let cancel_list_task = *library
+            .get::<BridgeCancelListTaskJson>(b"MiraiRcloneCancelListTaskJson\0")
             .map_err(|error| error.to_string())?;
         let start_stream_server = *library
             .get::<BridgeStartStreamServer>(b"MiraiRcloneStartStreamServerJson\0")
@@ -1909,6 +2548,10 @@ impl RcloneBridgeRuntime {
             path,
             _library: library,
             list_json,
+            start_list_task,
+            list_task_progress,
+            list_task_result,
+            cancel_list_task,
             start_stream_server,
             reset_json,
             transfer_stats_json,
@@ -1923,6 +2566,34 @@ impl RcloneBridgeRuntime {
         limit: i32,
     ) -> Result<String, String> {
         self.call_string((self.list_json)(config_path, remote_path, limit as c_int))
+    }
+
+    unsafe fn call_start_list_task(
+        &self,
+        config_path: *const c_char,
+        remote_path: *const c_char,
+        limit: i32,
+    ) -> Result<String, String> {
+        self.call_string((self.start_list_task)(
+            config_path,
+            remote_path,
+            limit as c_int,
+        ))
+    }
+
+    unsafe fn call_list_task_progress(&self, task_id: &str) -> Result<String, String> {
+        let task_id = CString::new(task_id).map_err(|error| error.to_string())?;
+        self.call_string((self.list_task_progress)(task_id.as_ptr()))
+    }
+
+    unsafe fn call_list_task_result(&self, task_id: &str) -> Result<String, String> {
+        let task_id = CString::new(task_id).map_err(|error| error.to_string())?;
+        self.call_string((self.list_task_result)(task_id.as_ptr()))
+    }
+
+    unsafe fn call_cancel_list_task(&self, task_id: &str) -> Result<String, String> {
+        let task_id = CString::new(task_id).map_err(|error| error.to_string())?;
+        self.call_string((self.cancel_list_task)(task_id.as_ptr()))
     }
 
     unsafe fn call_start_stream_server(
@@ -2171,9 +2842,15 @@ pub fn run() {
             let window_config = app.config().app.windows.first().ok_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::NotFound, "main window config missing")
             })?;
-            tauri::WebviewWindowBuilder::from_config(app, window_config)?
+            let window = tauri::WebviewWindowBuilder::from_config(app, window_config)?
                 .data_directory(webview_dir.clone())
                 .build()?;
+            #[cfg(windows)]
+            {
+                if let Ok(mut guard) = APP_WEBVIEW_WINDOW.get_or_init(|| Mutex::new(None)).lock() {
+                    *guard = Some(window);
+                }
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -2183,6 +2860,9 @@ pub fn run() {
             reload_proxy,
             list_videos,
             scan_videos,
+            start_scan_videos,
+            scan_job_status,
+            cancel_scan_job,
             rclone_list,
             play_video,
             prepare_playback,
@@ -2190,10 +2870,12 @@ pub fn run() {
             player_seek,
             player_seek_to,
             player_set_volume,
+            player_set_speed,
             player_select_audio,
             player_select_subtitle,
             player_load_subtitle,
             player_state,
+            toggle_window_fullscreen,
             player_stop,
             player_set_fullscreen,
             set_player_surface
