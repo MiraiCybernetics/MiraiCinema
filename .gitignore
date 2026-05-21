@@ -8,3 +8,4 @@ src-tauri/target/
 mpv-dev-*/
 mpv-dev-*.7z
 native/rclone-bridge/build/
+mpv-dev-x86_64-v3-20260517-git-059bc70.zip
