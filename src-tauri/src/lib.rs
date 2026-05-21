@@ -1974,7 +1974,7 @@ fn videos_for_metadata(
     let where_status = if full {
         ""
     } else {
-        "AND (metadata_status = '' OR metadata_status IN ('pending', 'error'))"
+        "AND (metadata_status = '' OR metadata_status IN ('pending', 'error', 'not_found'))"
     };
     let sql = format!(
         r#"
@@ -2654,10 +2654,22 @@ fn pick_tmdb_candidate(
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or_default(),
             ]);
-            let norm = normalize_title(&title);
-            target_norms
-                .iter()
-                .any(|target| norm.contains(target) || target == &norm)
+            let original = first_text([
+                candidate
+                    .get("original_title")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default(),
+                candidate
+                    .get("original_name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default(),
+            ]);
+            let candidate_norms = [normalize_title(&title), normalize_title(&original)];
+            target_norms.iter().any(|target| {
+                candidate_norms
+                    .iter()
+                    .any(|norm| !target.is_empty() && (norm.contains(target) || target == norm))
+            })
         })
 }
 
