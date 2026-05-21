@@ -642,6 +642,19 @@ fn set_player_surface(
     }
 }
 
+#[tauri::command]
+fn player_set_fullscreen(
+    window: tauri::Window,
+    fullscreen: bool,
+) -> Result<PlayerCommandResult, String> {
+    window
+        .set_fullscreen(fullscreen)
+        .map_err(|error| error.to_string())?;
+    Ok(PlayerCommandResult {
+        status: if fullscreen { "fullscreen" } else { "windowed" }.to_string(),
+    })
+}
+
 fn open_database() -> Result<Connection, String> {
     let data_dir = runtime_data_dir();
     fs::create_dir_all(&data_dir).map_err(|error| error.to_string())?;
@@ -1834,6 +1847,7 @@ pub fn run() {
             player_load_subtitle,
             player_state,
             player_stop,
+            player_set_fullscreen,
             set_player_surface
         ])
         .run(tauri::generate_context!())

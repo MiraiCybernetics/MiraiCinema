@@ -44,6 +44,7 @@ const els = {
   playerStatus: document.querySelector("#playerStatus"),
   playerTitle: document.querySelector("#playerTitle"),
   videoSurface: document.querySelector("#videoSurface"),
+  playerOverlay: document.querySelector("#playerOverlay"),
   pauseBtn: document.querySelector("#pauseBtn"),
   resumeBtn: document.querySelector("#resumeBtn"),
   backBtn: document.querySelector("#backBtn"),
@@ -354,6 +355,12 @@ function errorMessage(error) {
 
 function playerSurfaceBounds(visible) {
   const rect = els.videoSurface.getBoundingClientRect();
+  const overlayRect = els.playerOverlay?.getBoundingClientRect();
+  const blockedBottom =
+    visible && playerActive && overlayRect && overlayRect.height > 0
+      ? Math.max(0, rect.bottom - Math.max(rect.top, overlayRect.top - 8))
+      : 0;
+  const height = Math.max(0, rect.height - blockedBottom);
   const scale = window.devicePixelRatio || 1;
   const inViewport =
     rect.right > 0 &&
@@ -364,8 +371,8 @@ function playerSurfaceBounds(visible) {
     x: rect.left * scale,
     y: rect.top * scale,
     width: rect.width * scale,
-    height: rect.height * scale,
-    visible: Boolean(visible && inViewport),
+    height: height * scale,
+    visible: Boolean(visible && inViewport && height >= 2),
   };
 }
 
@@ -991,21 +998,18 @@ function setPlayerFillWindow(enabled) {
 }
 
 async function setPlayerFullscreen(enabled) {
-  playerFullscreen = enabled;
   if (enabled) {
     setPlayerFillWindow(true);
   }
   try {
-    const appWindow = window.__TAURI__?.window?.getCurrentWindow?.();
-    if (appWindow?.setFullscreen) {
-      await appWindow.setFullscreen(enabled);
-    } else if (enabled && document.documentElement.requestFullscreen) {
-      await document.documentElement.requestFullscreen();
-    } else if (!enabled && document.fullscreenElement) {
-      await document.exitFullscreen();
-    }
+    await tauriInvoke("player_set_fullscreen", { fullscreen: enabled });
+    playerFullscreen = enabled;
   } catch (error) {
     els.scanState.textContent = errorMessage(error);
+    if (enabled) {
+      setPlayerFillWindow(false);
+    }
+    return;
   }
   if (!enabled) {
     setPlayerFillWindow(false);
@@ -1084,15 +1088,6 @@ els.fillWindowBtn.addEventListener("click", () => {
 });
 els.fullscreenBtn.addEventListener("click", () => {
   setPlayerFullscreen(!playerFullscreen);
-});
-document.addEventListener("fullscreenchange", () => {
-  if (!document.fullscreenElement && playerFullscreen) {
-    playerFullscreen = false;
-    els.fullscreenBtn.textContent = "全屏";
-    if (playerFillWindow) {
-      setPlayerFillWindow(false);
-    }
-  }
 });
 window.addEventListener("resize", scheduleSurfaceSync);
 window.addEventListener("scroll", scheduleSurfaceSync, true);
