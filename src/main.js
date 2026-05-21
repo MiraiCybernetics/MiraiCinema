@@ -11,7 +11,14 @@ let playerFullscreen = false;
 let runtimePreparePending = false;
 let runtimePrepared = false;
 let scanJobPolling = false;
+let activePage = "library";
+let libraryRefreshInFlight = false;
+let libraryRefreshDirty = false;
+let lastMetadataLibraryRefreshAt = 0;
+let lastMetadataLibraryRefreshDone = -1;
 let pointerHold = null;
+
+const METADATA_LIBRARY_REFRESH_INTERVAL_MS = 2500;
 
 const els = {
   subtitle: document.querySelector("#subtitle"),
@@ -107,6 +114,7 @@ function renderStatus(status) {
 }
 
 function setPage(pageName) {
+  activePage = pageName;
   for (const tab of els.pageTabs) {
     tab.classList.toggle("is-active", tab.dataset.page === pageName);
   }
@@ -115,6 +123,11 @@ function setPage(pageName) {
   }
   if (pageName === "library") {
     scheduleSurfaceSync();
+    if (libraryRefreshDirty) {
+      refreshLibraryVideos().catch((error) => {
+        els.libraryMeta.textContent = error.message || String(error);
+      });
+    }
   } else {
     syncPlayerSurface(false).catch(() => {});
   }
@@ -357,8 +370,9 @@ async function pollScanJobUntilDone() {
     while (true) {
       const snapshot = await tauriInvoke("scan_job_status");
       renderScanJob(snapshot);
+      await refreshLibraryForMetadataJob(snapshot);
       if (!snapshot.running) {
-        await loadVideos();
+        await refreshLibraryVideos();
         return;
       }
       await sleep(1000);
@@ -376,6 +390,40 @@ function scanSummaryMessage(result) {
 function metadataSummaryMessage(result) {
   const failed = result.metadata_failed ? `，失败 ${result.metadata_failed} 个` : "";
   return `元数据完成 ${result.metadata_done || 0}/${result.metadata_total || 0} 个${failed}`;
+}
+
+async function refreshLibraryForMetadataJob(snapshot) {
+  const job = snapshot?.job;
+  if (job?.kind !== "metadata") {
+    return;
+  }
+  const done = Number(job.done || 0);
+  const now = Date.now();
+  const running = job.status === "running" || job.status === "canceling";
+  if (running) {
+    if (
+      done === lastMetadataLibraryRefreshDone &&
+      now - lastMetadataLibraryRefreshAt < METADATA_LIBRARY_REFRESH_INTERVAL_MS
+    ) {
+      return;
+    }
+    if (now - lastMetadataLibraryRefreshAt < METADATA_LIBRARY_REFRESH_INTERVAL_MS) {
+      libraryRefreshDirty = true;
+      return;
+    }
+  }
+
+  lastMetadataLibraryRefreshAt = now;
+  lastMetadataLibraryRefreshDone = done;
+  if (activePage !== "library") {
+    libraryRefreshDirty = true;
+    return;
+  }
+  try {
+    await refreshLibraryVideos();
+  } catch (error) {
+    els.libraryMeta.textContent = error.message || String(error);
+  }
 }
 
 async function cancelScanJob() {
@@ -1422,6 +1470,20 @@ async function loadVideos() {
     limit: 300,
   });
   renderVideos(payload);
+}
+
+async function refreshLibraryVideos() {
+  if (libraryRefreshInFlight) {
+    libraryRefreshDirty = true;
+    return;
+  }
+  libraryRefreshInFlight = true;
+  libraryRefreshDirty = false;
+  try {
+    await loadVideos();
+  } finally {
+    libraryRefreshInFlight = false;
+  }
 }
 
 let searchTimer = 0;
