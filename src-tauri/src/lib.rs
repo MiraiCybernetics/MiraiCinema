@@ -2339,10 +2339,10 @@ fn parse_with_regex(video: &MetadataVideo) -> ParsedMetadata {
         .min()
         .unwrap_or(cleaned.len());
     let mut title = remove_noise(cleaned[..split_at].trim_matches([' ', '-', '.', '_']));
-    if title.is_empty() && series_hint {
+    if title.is_empty() && (series_hint || season.is_some() || episode.is_some()) {
         title = series_title_from_path(&video.rel_path);
     }
-    if series_hint && is_bare_episode_title(&title) {
+    if is_bare_episode_title(&title) {
         let path_title = series_title_from_path(&video.rel_path);
         if !path_title.is_empty() {
             title = path_title;
@@ -3204,7 +3204,7 @@ fn pick_tmdb_candidate(
         .iter()
         .cloned()
         .max_by_key(|candidate| tmdb_candidate_score(candidate, parsed, candidates.len()))
-        .filter(|candidate| tmdb_candidate_score(candidate, parsed, candidates.len()) >= 35)
+        .filter(|candidate| tmdb_candidate_score(candidate, parsed, candidates.len()) >= 30)
 }
 
 fn tmdb_candidate_score(
@@ -3521,11 +3521,39 @@ fn tmdb_not_found_message(diagnostics: &serde_json::Value) -> String {
     let candidate_count = diagnostics
         .get("candidate_count")
         .and_then(serde_json::Value::as_u64)
+        .or_else(|| {
+            diagnostics
+                .pointer("/selection/llm_tool_call/candidate_count")
+                .and_then(serde_json::Value::as_u64)
+        })
+        .or_else(|| {
+            diagnostics
+                .pointer("/selection/llm_tool_call/candidates")
+                .and_then(serde_json::Value::as_array)
+                .map(|items| items.len() as u64)
+        })
+        .or_else(|| {
+            diagnostics
+                .pointer("/selection/fallback/candidate_count")
+                .and_then(serde_json::Value::as_u64)
+        })
+        .or_else(|| {
+            diagnostics
+                .pointer("/selection/fallback/candidates")
+                .and_then(serde_json::Value::as_array)
+                .map(|items| items.len() as u64)
+        })
         .unwrap_or(0);
-    let llm_error = diagnostics
-        .pointer("/selection/llm/error")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
+    let llm_error = first_text([
+        diagnostics
+            .pointer("/selection/llm_tool_call/error")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default(),
+        diagnostics
+            .pointer("/selection/llm/error")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default(),
+    ]);
     let fallback_reason = diagnostics
         .pointer("/selection/fallback/reason")
         .and_then(serde_json::Value::as_str)
@@ -3536,14 +3564,21 @@ fn tmdb_not_found_message(diagnostics: &serde_json::Value) -> String {
         .and_then(|items| items.first())
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
+    let tool_first_error = diagnostics
+        .pointer("/selection/llm_tool_call/errors")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|items| items.first())
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
     if candidate_count == 0 {
         return first_text([
             first_error,
+            tool_first_error,
             "TMDB returned no candidates for generated queries",
         ]);
     }
     first_text([
-        llm_error,
+        llm_error.as_str(),
         fallback_reason,
         "TMDB candidates found but none accepted",
     ])
