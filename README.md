@@ -26,6 +26,8 @@ Local development packages such as `mpv-dev-*` are ignored and should not be com
 
 ## Development
 
+Commit and handoff rules are documented in `docs/COMMIT_PROMPT.md`.
+
 ```powershell
 cargo check --manifest-path src-tauri\Cargo.toml
 .\scripts\build-rclone-bridge.ps1
