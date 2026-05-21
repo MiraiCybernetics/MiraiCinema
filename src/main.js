@@ -39,6 +39,7 @@ const els = {
   vfsCacheMaxSize: document.querySelector("#vfsCacheMaxSize"),
   vfsCacheMaxAge: document.querySelector("#vfsCacheMaxAge"),
   saveSettingsBtn: document.querySelector("#saveSettingsBtn"),
+  reloadProxyBtn: document.querySelector("#reloadProxyBtn"),
   scanBtn: document.querySelector("#scanBtn"),
   scanState: document.querySelector("#scanState"),
   scanJobPanel: document.querySelector("#scanJobPanel"),
@@ -178,6 +179,7 @@ async function loadSettings() {
 
 async function saveSettings() {
   els.saveSettingsBtn.disabled = true;
+  els.reloadProxyBtn.disabled = true;
   els.settingsState.textContent = "正在保存";
   try {
     const settings = await tauriInvoke("save_settings", {
@@ -191,12 +193,33 @@ async function saveSettings() {
     els.settingsState.textContent = error.message || String(error);
   } finally {
     els.saveSettingsBtn.disabled = false;
+    els.reloadProxyBtn.disabled = false;
+  }
+}
+
+async function reloadProxy() {
+  els.reloadProxyBtn.disabled = true;
+  els.saveSettingsBtn.disabled = true;
+  els.settingsState.textContent = "正在重载网络代理";
+  try {
+    const settings = await tauriInvoke("reload_proxy", {
+      settings: settingsPayload(),
+    });
+    fillSettings(settings);
+    runtimePrepared = false;
+    els.settingsState.textContent = "网络代理已重载";
+  } catch (error) {
+    els.settingsState.textContent = error.message || String(error);
+  } finally {
+    els.reloadProxyBtn.disabled = false;
+    els.saveSettingsBtn.disabled = false;
   }
 }
 
 async function scanVideos() {
   els.scanBtn.disabled = true;
   els.saveSettingsBtn.disabled = true;
+  els.reloadProxyBtn.disabled = true;
   els.scanState.textContent = "扫描任务已提交";
   try {
     const snapshot = await tauriInvoke("start_scan_videos", {
@@ -213,6 +236,7 @@ async function scanVideos() {
 function setScanBusy(busy) {
   els.scanBtn.disabled = busy;
   els.saveSettingsBtn.disabled = busy;
+  els.reloadProxyBtn.disabled = busy;
   els.cancelScanBtn.disabled = !busy;
 }
 
@@ -1306,6 +1330,7 @@ els.searchInput.addEventListener("input", () => {
 
 els.refreshBtn.addEventListener("click", refreshStatus);
 els.saveSettingsBtn.addEventListener("click", saveSettings);
+els.reloadProxyBtn.addEventListener("click", reloadProxy);
 els.scanBtn.addEventListener("click", scanVideos);
 els.cancelScanBtn.addEventListener("click", cancelScanJob);
 for (const tab of els.pageTabs) {

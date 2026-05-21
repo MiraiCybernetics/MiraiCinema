@@ -26,6 +26,7 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config"
 	"github.com/rclone/rclone/fs/config/configfile"
+	"github.com/rclone/rclone/fs/fshttp"
 	"github.com/rclone/rclone/fs/walk"
 )
 
@@ -110,6 +111,11 @@ var listTasks struct {
 	next    uint64
 	current map[string]*listTask
 }
+
+// ProxyFromEnvironment caches env values; reset lets proxy changes apply without restart.
+//
+//go:linkname resetHTTPProxyConfig net/http.resetProxyConfig
+func resetHTTPProxyConfig()
 
 func init() {
 	configfile.Install()
@@ -430,6 +436,20 @@ func MiraiRcloneStartStreamServerJson(configPath *C.char, remotePath *C.char) *C
 		ConfigPath: configKey,
 		RemotePath: remoteValue,
 	})
+}
+
+//export MiraiRcloneResetJson
+func MiraiRcloneResetJson() *C.char {
+	serverState.Lock()
+	if serverState.current != nil {
+		_ = serverState.current.server.Close()
+		serverState.current = nil
+	}
+	serverState.Unlock()
+
+	resetHTTPProxyConfig()
+	fshttp.ResetTransport()
+	return jsonString(map[string]string{"status": "reset"})
 }
 
 //export MiraiRcloneBridgeFreeString
