@@ -150,6 +150,20 @@ const VIDEO_EXTENSIONS: &[&str] = &[
     ".3g2", ".3gp", ".avi", ".flv", ".m2ts", ".m4v", ".mkv", ".mov", ".mp4", ".mpeg", ".mpg",
     ".mts", ".ogm", ".ogv", ".rmvb", ".ts", ".vob", ".webm", ".wmv",
 ];
+const SETTING_KEYS: &[&str] = &[
+    "config_path",
+    "remote_path",
+    "llm_api_key",
+    "llm_base_url",
+    "llm_model",
+    "llm_rpm",
+    "tmdb_api_key",
+    "tmdb_language",
+    "metadata_workers",
+    "vfs_cache_dir",
+    "vfs_cache_max_size",
+    "vfs_cache_max_age",
+];
 
 type BridgeListJson = unsafe extern "C" fn(*const c_char, *const c_char, c_int) -> *mut c_char;
 type BridgeStartStreamServer = unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_char;
@@ -607,6 +621,20 @@ fn init_database(conn: &Connection) -> rusqlite::Result<()> {
                 [],
             )?;
         }
+    }
+    insert_default_settings(conn)?;
+    Ok(())
+}
+
+fn insert_default_settings(conn: &Connection) -> rusqlite::Result<()> {
+    for key in SETTING_KEYS {
+        conn.execute(
+            r#"
+            INSERT INTO settings(key, value) VALUES(?, ?)
+            ON CONFLICT(key) DO NOTHING
+            "#,
+            (*key, default_setting_value(key)),
+        )?;
     }
     Ok(())
 }
