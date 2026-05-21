@@ -287,6 +287,22 @@ struct SourceMetadata {
     raw: serde_json::Value,
 }
 
+struct TmdbLookup {
+    source: Option<SourceMetadata>,
+    diagnostics: serde_json::Value,
+}
+
+struct TmdbSearchResult {
+    candidates: Vec<serde_json::Value>,
+    log: serde_json::Value,
+    error: Option<String>,
+}
+
+struct TmdbSelection {
+    candidate: Option<serde_json::Value>,
+    diagnostics: serde_json::Value,
+}
+
 struct MetadataUpdate {
     media_type: String,
     parsed_title: String,
@@ -1029,15 +1045,31 @@ fn metadata_job_blocking(
         match outcome.result {
             Ok(update) => {
                 let status = update.metadata_status.clone();
+                let metadata_error = update.metadata_error.clone();
                 if let Err(error) = update_video_metadata(&conn, outcome.video.id, &update) {
                     write_error = Some(error);
                     stop.store(true, Ordering::Relaxed);
                     break;
                 }
-                if status == "error" {
-                    failed += 1;
-                } else {
+                if status == "done" {
                     done += 1;
+                } else {
+                    failed += 1;
+                    if let Err(job_error) = update_scan_job(job_id, |job| {
+                        append_scan_log(
+                            job,
+                            &format!(
+                                "{}：{}：{}",
+                                status,
+                                video_name,
+                                first_text([metadata_error.as_str(), "未找到匹配元数据"])
+                            ),
+                        );
+                    }) {
+                        write_error = Some(job_error);
+                        stop.store(true, Ordering::Relaxed);
+                        break;
+                    }
                 }
             }
             Err(error) => {
@@ -2041,18 +2073,24 @@ fn enrich_video_metadata(
     limiter: &RpmLimiter,
 ) -> Result<MetadataUpdate, String> {
     let parsed = parse_with_llm(video, config, client, limiter);
-    let source = if config.tmdb_api_key.trim().is_empty() {
-        None
+    let tmdb = if config.tmdb_api_key.trim().is_empty() {
+        TmdbLookup {
+            source: None,
+            diagnostics: serde_json::json!({
+                "status": "skipped",
+                "reason": "TMDB API key is empty",
+            }),
+        }
     } else {
-        search_tmdb(&parsed, config, client)
+        search_tmdb(video, &parsed, config, client, limiter)
     };
-    Ok(metadata_update_from_parts(video, parsed, source))
+    Ok(metadata_update_from_parts(video, parsed, tmdb))
 }
 
 fn metadata_update_from_parts(
     video: &MetadataVideo,
     parsed: ParsedMetadata,
-    source: Option<SourceMetadata>,
+    tmdb: TmdbLookup,
 ) -> MetadataUpdate {
     let now = scan_marker();
     let mut media_type = parsed.media_type.clone();
@@ -2060,6 +2098,7 @@ fn metadata_update_from_parts(
         media_type = "tv".to_string();
     }
     let mut metadata_json = serde_json::json!({ "parsed": parsed });
+    metadata_json["tmdb"] = tmdb.diagnostics.clone();
     let mut update = MetadataUpdate {
         media_type,
         parsed_title: metadata_json["parsed"]["title"]
@@ -2094,12 +2133,12 @@ fn metadata_update_from_parts(
         metadata_source: String::new(),
         metadata_id: String::new(),
         metadata_status: "not_found".to_string(),
-        metadata_error: String::new(),
+        metadata_error: tmdb_not_found_message(&tmdb.diagnostics),
         metadata_json: String::new(),
         enriched_at: now,
     };
 
-    if let Some(source) = source {
+    if let Some(source) = tmdb.source {
         metadata_json["source"] = source.raw.clone();
         update.display_title = first_text([source.title.as_str(), update.display_title.as_str()]);
         update.chinese_title =
@@ -2115,6 +2154,7 @@ fn metadata_update_from_parts(
         update.metadata_source = source.source;
         update.metadata_id = source.source_id;
         update.metadata_status = "done".to_string();
+        update.metadata_error = String::new();
     }
     update.metadata_json = metadata_json.to_string();
     update
@@ -2195,12 +2235,11 @@ fn parse_with_llm(
     if config.llm_api_key.trim().is_empty() {
         return fallback;
     }
-    limiter.wait();
-    let endpoint = format!("{}/responses", config.llm_base_url.trim_end_matches('/'));
     let prompt = serde_json::json!({
         "file_name": video.name,
         "relative_path": video.rel_path,
-        "fallback_parse": fallback,
+        "path_title_candidates": path_title_candidates(video),
+        "fallback_parse": fallback.clone(),
     });
     let body = serde_json::json!({
         "model": config.llm_model,
@@ -2215,30 +2254,25 @@ fn parse_with_llm(
             }
         ]
     });
-    match client
-        .post(endpoint)
-        .bearer_auth(&config.llm_api_key)
-        .json(&body)
-        .send()
-        .and_then(|response| response.error_for_status())
-        .and_then(|response| response.json::<serde_json::Value>())
-    {
+    match post_llm_response(config, client, limiter, &body, "parse filename") {
         Ok(value) => {
-            let text = value
-                .get("output_text")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string)
-                .or_else(|| extract_response_text(&value))
-                .unwrap_or_default();
-            let mut parsed = parse_json_object(&text)
-                .map(parsed_from_value)
-                .map(normalize_parse)
-                .unwrap_or_else(|| fallback.clone());
-            parsed.parser = "llm".to_string();
-            parsed
+            let text = llm_response_text(&value);
+            if let Some(parsed) = parse_json_object(&text).map(parsed_from_value) {
+                let mut parsed = normalize_parse(parsed);
+                parsed.parser = "llm".to_string();
+                parsed
+            } else {
+                ParsedMetadata {
+                    parser_error: format!(
+                        "LLM parse returned non-JSON output: {}",
+                        truncate_text(&text, 300)
+                    ),
+                    ..fallback
+                }
+            }
         }
         Err(error) => ParsedMetadata {
-            parser_error: error.to_string(),
+            parser_error: error,
             ..fallback
         },
     }
@@ -2299,7 +2333,13 @@ fn parse_with_regex(video: &MetadataVideo) -> ParsedMetadata {
         .unwrap_or(cleaned.len());
     let mut title = remove_noise(cleaned[..split_at].trim_matches([' ', '-', '.', '_']));
     if title.is_empty() && series_hint {
-        title = parent_dir_name(&video.rel_path);
+        title = series_title_from_path(&video.rel_path);
+    }
+    if series_hint && is_bare_episode_title(&title) {
+        let path_title = series_title_from_path(&video.rel_path);
+        if !path_title.is_empty() {
+            title = path_title;
+        }
     }
     if title.is_empty() {
         title = stem;
@@ -2422,42 +2462,168 @@ fn extract_response_text(value: &serde_json::Value) -> Option<String> {
     None
 }
 
+fn llm_response_text(value: &serde_json::Value) -> String {
+    value
+        .get("output_text")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .or_else(|| extract_response_text(value))
+        .unwrap_or_default()
+}
+
+fn post_llm_response(
+    config: &MetadataConfig,
+    client: &Client,
+    limiter: &RpmLimiter,
+    body: &serde_json::Value,
+    purpose: &str,
+) -> Result<serde_json::Value, String> {
+    let endpoint = format!("{}/responses", config.llm_base_url.trim_end_matches('/'));
+    let mut last_error = String::new();
+    for attempt in 1..=3 {
+        limiter.wait();
+        match client
+            .post(&endpoint)
+            .bearer_auth(&config.llm_api_key)
+            .json(body)
+            .send()
+        {
+            Ok(response) => {
+                let status = response.status();
+                match response.text() {
+                    Ok(text) if status.is_success() => {
+                        return serde_json::from_str::<serde_json::Value>(&text).map_err(|error| {
+                            format!(
+                                "{purpose} invalid JSON response: {error}; body={}",
+                                truncate_text(&text, 300)
+                            )
+                        });
+                    }
+                    Ok(text) => {
+                        last_error = format!("HTTP {status}: {}", truncate_text(&text, 300));
+                    }
+                    Err(error) => {
+                        last_error =
+                            format!("read response error: {}", format_reqwest_error(&error));
+                    }
+                }
+            }
+            Err(error) => {
+                last_error = format_reqwest_error(&error);
+            }
+        }
+        if attempt < 3 {
+            thread::sleep(Duration::from_millis(400 * attempt));
+        }
+    }
+    Err(format!("{purpose} failed after 3 attempts: {last_error}"))
+}
+
 fn search_tmdb(
+    video: &MetadataVideo,
     parsed: &ParsedMetadata,
     config: &MetadataConfig,
     client: &Client,
-) -> Option<SourceMetadata> {
-    let queries = unique_strings([
-        parsed.chinese_title.as_str(),
-        parsed.title.as_str(),
-        parsed.original_title.as_str(),
-    ]);
+    limiter: &RpmLimiter,
+) -> TmdbLookup {
+    let queries = tmdb_query_terms(video, parsed);
     if queries.is_empty() {
-        return None;
+        return TmdbLookup {
+            source: None,
+            diagnostics: serde_json::json!({
+                "status": "not_found",
+                "reason": "no usable search query",
+                "queries": [],
+                "candidate_count": 0,
+                "candidates": [],
+                "errors": [],
+            }),
+        };
     }
     let mut candidates = Vec::new();
-    for query in queries {
-        match parsed.media_type.as_str() {
-            "tv" => candidates.extend(tmdb_search("tv", &query, None, config, client)),
-            "movie" => candidates.extend(tmdb_search("movie", &query, parsed.year, config, client)),
-            _ => {
-                candidates.extend(tmdb_search("movie", &query, parsed.year, config, client));
-                candidates.extend(tmdb_search("tv", &query, None, config, client));
+    let mut search_logs = Vec::new();
+    let mut errors = Vec::new();
+    for query in &queries {
+        for (kind, year) in tmdb_search_plan(parsed) {
+            let result = tmdb_search(kind, query, year, config, client);
+            if let Some(error) = result.error.clone() {
+                errors.push(error);
             }
+            candidates.extend(result.candidates);
+            search_logs.push(result.log);
         }
     }
-    let best = pick_tmdb_candidate(&candidates, parsed)?;
+    candidates = dedupe_tmdb_candidates(candidates);
+    let candidate_count = candidates.len();
+    let llm_selection =
+        select_tmdb_candidate_with_llm(video, parsed, &candidates, config, client, limiter);
+    let fallback_selection = if llm_selection.candidate.is_none() {
+        let fallback = pick_tmdb_candidate(&candidates, parsed);
+        serde_json::json!({
+            "method": "heuristic",
+            "selected": fallback.as_ref().map(slim_tmdb_candidate),
+            "reason": if fallback.is_some() { "heuristic accepted candidate" } else { "heuristic found no safe candidate" },
+        })
+    } else {
+        serde_json::json!({
+            "method": "heuristic",
+            "skipped": true,
+            "reason": "LLM selected candidate",
+        })
+    };
+    let best = llm_selection
+        .candidate
+        .clone()
+        .or_else(|| pick_tmdb_candidate(&candidates, parsed));
+    let mut diagnostics = serde_json::json!({
+        "status": "not_found",
+        "queries": queries,
+        "searches": search_logs,
+        "candidate_count": candidate_count,
+        "candidates": candidates.iter().take(24).map(slim_tmdb_candidate).collect::<Vec<_>>(),
+        "selection": {
+            "llm": llm_selection.diagnostics,
+            "fallback": fallback_selection,
+        },
+        "errors": errors,
+    });
+    let Some(best) = best else {
+        return TmdbLookup {
+            source: None,
+            diagnostics,
+        };
+    };
     let kind = best
         .get("media_type")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("movie");
-    let id = best.get("id")?.as_i64()?;
-    let detail = tmdb_get(
+    let Some(id) = best.get("id").and_then(serde_json::Value::as_i64) else {
+        diagnostics["status"] = serde_json::Value::String("error".to_string());
+        diagnostics["detail_error"] =
+            serde_json::Value::String("selected TMDB candidate has no numeric id".to_string());
+        return TmdbLookup {
+            source: None,
+            diagnostics,
+        };
+    };
+    let detail = match tmdb_get(
         &format!("/{kind}/{id}"),
         &[("append_to_response", "credits".to_string())],
         config,
         client,
-    )?;
+    ) {
+        Ok(detail) => detail,
+        Err(error) => {
+            diagnostics["status"] = serde_json::Value::String("error".to_string());
+            diagnostics["detail_error"] = serde_json::Value::String(error);
+            return TmdbLookup {
+                source: None,
+                diagnostics,
+            };
+        }
+    };
+    diagnostics["status"] = serde_json::Value::String("done".to_string());
+    diagnostics["selected"] = slim_tmdb_candidate(&best);
     let (title, original_title, date) = if kind == "tv" {
         (
             json_string(&detail, "name"),
@@ -2485,7 +2651,7 @@ fn search_tmdb(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    Some(SourceMetadata {
+    let source = SourceMetadata {
         source: "tmdb".to_string(),
         source_id: format!("tmdb:{kind}:{id}"),
         title: title.clone(),
@@ -2504,7 +2670,201 @@ fn search_tmdb(
         overview: json_string(&detail, "overview"),
         cast,
         raw: detail,
-    })
+    };
+    TmdbLookup {
+        source: Some(source),
+        diagnostics,
+    }
+}
+
+fn tmdb_query_terms(video: &MetadataVideo, parsed: &ParsedMetadata) -> Vec<String> {
+    let mut terms = Vec::new();
+    add_query_term(&mut terms, &parsed.chinese_title);
+    add_query_term(&mut terms, &parsed.title);
+    add_query_term(&mut terms, &parsed.original_title);
+    for value in path_title_candidates(video) {
+        add_query_term(&mut terms, &value);
+    }
+    for value in [
+        parsed.chinese_title.as_str(),
+        parsed.title.as_str(),
+        parsed.original_title.as_str(),
+    ] {
+        for part in split_mixed_title_terms(value) {
+            add_query_term(&mut terms, &part);
+        }
+    }
+    terms.truncate(10);
+    terms
+}
+
+fn add_query_term(terms: &mut Vec<String>, value: &str) {
+    let value = normalize_query_text(value);
+    if value.len() < 2 || is_bare_episode_title(&value) {
+        return;
+    }
+    if !terms.iter().any(|item| item.eq_ignore_ascii_case(&value)) {
+        terms.push(value);
+    }
+}
+
+fn normalize_query_text(value: &str) -> String {
+    let bracket_re = Regex::new(r"[\[\]【】()（）]").expect("valid bracket cleanup regex");
+    let space_re = Regex::new(r"\s+").expect("valid whitespace regex");
+    let value = bracket_re.replace_all(value, " ");
+    let value = value.replace(['.', '_'], " ");
+    remove_noise(space_re.replace_all(&value, " ").trim())
+}
+
+fn tmdb_search_plan(parsed: &ParsedMetadata) -> Vec<(&'static str, Option<i64>)> {
+    let mut plan = Vec::new();
+    match parsed.media_type.as_str() {
+        "tv" => {
+            plan.push(("tv", None));
+            plan.push(("movie", parsed.year));
+            plan.push(("movie", None));
+        }
+        "movie" => {
+            plan.push(("movie", parsed.year));
+            plan.push(("movie", None));
+            plan.push(("tv", None));
+        }
+        _ => {
+            plan.push(("movie", parsed.year));
+            plan.push(("movie", None));
+            plan.push(("tv", None));
+        }
+    }
+    plan.dedup();
+    plan
+}
+
+fn dedupe_tmdb_candidates(candidates: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    let mut seen = HashSet::new();
+    let mut result = Vec::new();
+    for candidate in candidates {
+        let kind = candidate
+            .get("media_type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let id = candidate
+            .get("id")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or_default();
+        let key = format!("{kind}:{id}");
+        if id != 0 && seen.insert(key) {
+            result.push(candidate);
+        }
+    }
+    result
+}
+
+fn select_tmdb_candidate_with_llm(
+    video: &MetadataVideo,
+    parsed: &ParsedMetadata,
+    candidates: &[serde_json::Value],
+    config: &MetadataConfig,
+    client: &Client,
+    limiter: &RpmLimiter,
+) -> TmdbSelection {
+    if candidates.is_empty() {
+        return TmdbSelection {
+            candidate: None,
+            diagnostics: serde_json::json!({
+                "method": "llm",
+                "skipped": true,
+                "reason": "no candidates",
+            }),
+        };
+    }
+    if config.llm_api_key.trim().is_empty() {
+        return TmdbSelection {
+            candidate: None,
+            diagnostics: serde_json::json!({
+                "method": "llm",
+                "skipped": true,
+                "reason": "LLM API key is empty",
+            }),
+        };
+    }
+    let candidate_payload = candidates
+        .iter()
+        .take(24)
+        .map(slim_tmdb_candidate)
+        .collect::<Vec<_>>();
+    let body = serde_json::json!({
+        "model": config.llm_model,
+        "input": [
+            {
+                "role": "system",
+                "content": "你是影视元数据匹配器。候选列表来自 TMDB 搜索工具。只返回 JSON 对象，不要解释。字段：selected_media_type(movie/tv/null), selected_id(number/null), confidence(0-1), reason。只能从候选列表选择，无法确认时 selected_id 为 null。优先匹配文件名、路径、剧集/电影类型、年份；不要被清晰度、字幕组、编码、发布组误导。"
+            },
+            {
+                "role": "user",
+                "content": serde_json::json!({
+                    "file_name": video.name,
+                    "relative_path": video.rel_path,
+                    "parsed": parsed,
+                    "tmdb_candidates": candidate_payload,
+                }).to_string()
+            }
+        ]
+    });
+    let value = match post_llm_response(config, client, limiter, &body, "select TMDB candidate") {
+        Ok(value) => value,
+        Err(error) => {
+            return TmdbSelection {
+                candidate: None,
+                diagnostics: serde_json::json!({
+                    "method": "llm",
+                    "error": error,
+                }),
+            };
+        }
+    };
+    let text = llm_response_text(&value);
+    let Some(selection) = parse_json_object(&text) else {
+        return TmdbSelection {
+            candidate: None,
+            diagnostics: serde_json::json!({
+                "method": "llm",
+                "error": format!("LLM selection returned non-JSON output: {}", truncate_text(&text, 300)),
+            }),
+        };
+    };
+    let selected_id = selection.get("selected_id").and_then(|value| {
+        value
+            .as_i64()
+            .or_else(|| value.as_str()?.parse::<i64>().ok())
+    });
+    let selected_kind = selection
+        .get("selected_media_type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let confidence = selection
+        .get("confidence")
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(0.0);
+    let candidate = selected_id.and_then(|id| {
+        candidates.iter().find(|candidate| {
+            candidate.get("id").and_then(serde_json::Value::as_i64) == Some(id)
+                && (selected_kind.is_empty()
+                    || candidate
+                        .get("media_type")
+                        .and_then(serde_json::Value::as_str)
+                        == Some(selected_kind))
+        })
+    });
+    let accepted = confidence >= 0.35;
+    TmdbSelection {
+        candidate: if accepted { candidate.cloned() } else { None },
+        diagnostics: serde_json::json!({
+            "method": "llm",
+            "raw": selection,
+            "accepted": accepted && candidate.is_some(),
+            "matched_candidate": candidate.map(slim_tmdb_candidate),
+        }),
+    }
 }
 
 fn tmdb_search(
@@ -2513,7 +2873,7 @@ fn tmdb_search(
     year: Option<i64>,
     config: &MetadataConfig,
     client: &Client,
-) -> Vec<serde_json::Value> {
+) -> TmdbSearchResult {
     let mut params = vec![
         ("query", query.to_string()),
         ("include_adult", "false".to_string()),
@@ -2528,10 +2888,29 @@ fn tmdb_search(
             year.to_string(),
         ));
     }
-    let Some(data) = tmdb_get(&format!("/search/{kind}"), &params, config, client) else {
-        return Vec::new();
+    let data = match tmdb_get(&format!("/search/{kind}"), &params, config, client) {
+        Ok(data) => data,
+        Err(error) => {
+            let message = format!(
+                "TMDB search failed: kind={kind}, query={query}, year={}: {}",
+                year.map(|value| value.to_string()).unwrap_or_default(),
+                error
+            );
+            return TmdbSearchResult {
+                candidates: Vec::new(),
+                log: serde_json::json!({
+                    "kind": kind,
+                    "query": query,
+                    "year": year,
+                    "count": 0,
+                    "error": message,
+                }),
+                error: Some(message),
+            };
+        }
     };
-    data.get("results")
+    let candidates: Vec<serde_json::Value> = data
+        .get("results")
         .and_then(serde_json::Value::as_array)
         .map(|items| {
             items
@@ -2548,7 +2927,17 @@ fn tmdb_search(
                 })
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    TmdbSearchResult {
+        log: serde_json::json!({
+            "kind": kind,
+            "query": query,
+            "year": year,
+            "count": candidates.len(),
+        }),
+        candidates,
+        error: None,
+    }
 }
 
 fn tmdb_get(
@@ -2556,7 +2945,7 @@ fn tmdb_get(
     params: &[(&str, String)],
     config: &MetadataConfig,
     client: &Client,
-) -> Option<serde_json::Value> {
+) -> Result<serde_json::Value, String> {
     let url = format!("https://api.themoviedb.org/3{path}");
     let mut request = client
         .get(url)
@@ -2569,108 +2958,143 @@ fn tmdb_get(
     } else {
         request = request.query(&[("api_key", &config.tmdb_api_key)]);
     }
-    request
+    let response = request
         .send()
-        .ok()?
-        .error_for_status()
-        .ok()?
-        .json::<serde_json::Value>()
-        .ok()
+        .map_err(|error| format!("request error: {}", format_reqwest_error(&error)))?;
+    let status = response.status();
+    let text = response
+        .text()
+        .map_err(|error| format!("read response error: {}", format_reqwest_error(&error)))?;
+    if !status.is_success() {
+        return Err(format!("HTTP {status}: {}", truncate_text(&text, 300)));
+    }
+    serde_json::from_str::<serde_json::Value>(&text).map_err(|error| {
+        format!(
+            "invalid JSON response: {error}; body={}",
+            truncate_text(&text, 300)
+        )
+    })
 }
 
 fn pick_tmdb_candidate(
     candidates: &[serde_json::Value],
     parsed: &ParsedMetadata,
 ) -> Option<serde_json::Value> {
-    let target_titles = unique_strings([
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates
+        .iter()
+        .cloned()
+        .max_by_key(|candidate| tmdb_candidate_score(candidate, parsed, candidates.len()))
+        .filter(|candidate| tmdb_candidate_score(candidate, parsed, candidates.len()) >= 35)
+}
+
+fn tmdb_candidate_score(
+    candidate: &serde_json::Value,
+    parsed: &ParsedMetadata,
+    candidate_count: usize,
+) -> i64 {
+    let target_titles = expanded_match_terms([
         parsed.title.as_str(),
         parsed.chinese_title.as_str(),
         parsed.original_title.as_str(),
     ]);
-    let target_norms = target_titles
-        .iter()
-        .map(|title| normalize_title(title))
-        .filter(|title| !title.is_empty())
-        .collect::<Vec<_>>();
-    candidates
-        .iter()
-        .cloned()
-        .max_by_key(|candidate| {
-            let title = first_text([
-                candidate
-                    .get("title")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default(),
-                candidate
-                    .get("name")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default(),
-            ]);
-            let original = first_text([
-                candidate
-                    .get("original_title")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default(),
-                candidate
-                    .get("original_name")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default(),
-            ]);
-            let candidate_norms = [normalize_title(&title), normalize_title(&original)];
-            let mut score = 0_i64;
-            for target in &target_norms {
-                if candidate_norms.iter().any(|value| value == target) {
-                    score += 45;
-                } else if candidate_norms
-                    .iter()
-                    .any(|value| !target.is_empty() && value.contains(target))
-                {
-                    score += 18;
-                }
-            }
-            let year = year_from_date(&first_text([
-                candidate
-                    .get("release_date")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default(),
-                candidate
-                    .get("first_air_date")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default(),
-            ]));
-            if parsed.media_type != "tv" && parsed.year.is_some() && parsed.year == year {
-                score += 25;
-            }
-            score
-        })
-        .filter(|candidate| {
-            let title = first_text([
-                candidate
-                    .get("title")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default(),
-                candidate
-                    .get("name")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default(),
-            ]);
-            let original = first_text([
-                candidate
-                    .get("original_title")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default(),
-                candidate
-                    .get("original_name")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default(),
-            ]);
-            let candidate_norms = [normalize_title(&title), normalize_title(&original)];
-            target_norms.iter().any(|target| {
-                candidate_norms
-                    .iter()
-                    .any(|norm| !target.is_empty() && (norm.contains(target) || target == norm))
-            })
-        })
+    let candidate_norms = tmdb_candidate_title_norms(candidate);
+    let mut score = 0_i64;
+    for target in &target_titles {
+        if candidate_norms.iter().any(|value| value == target) {
+            score += 45;
+        } else if candidate_norms
+            .iter()
+            .any(|value| !target.is_empty() && (value.contains(target) || target.contains(value)))
+        {
+            score += 20;
+        }
+    }
+    let year = year_from_date(&first_text([
+        candidate
+            .get("release_date")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default(),
+        candidate
+            .get("first_air_date")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default(),
+    ]));
+    if parsed.year.is_some() && parsed.year == year {
+        score += 25;
+        if candidate_count == 1 {
+            score += 20;
+        }
+    }
+    let kind = candidate
+        .get("media_type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    if parsed.media_type == kind {
+        score += 12;
+    }
+    score
+}
+
+fn expanded_match_terms<const N: usize>(values: [&str; N]) -> Vec<String> {
+    let mut result = Vec::new();
+    for value in values {
+        add_match_term(&mut result, value);
+        for part in split_mixed_title_terms(value) {
+            add_match_term(&mut result, &part);
+        }
+    }
+    result
+}
+
+fn add_match_term(result: &mut Vec<String>, value: &str) {
+    let value = normalize_title(value);
+    if value.len() >= 2 && !result.iter().any(|item| item == &value) {
+        result.push(value);
+    }
+}
+
+fn tmdb_candidate_title_norms(candidate: &serde_json::Value) -> Vec<String> {
+    expanded_match_terms([
+        candidate
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default(),
+        candidate
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default(),
+        candidate
+            .get("original_title")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default(),
+        candidate
+            .get("original_name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default(),
+    ])
+}
+
+fn slim_tmdb_candidate(candidate: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "id": candidate.get("id").cloned().unwrap_or(serde_json::Value::Null),
+        "media_type": candidate.get("media_type").cloned().unwrap_or(serde_json::Value::Null),
+        "title": candidate.get("title").cloned().unwrap_or(serde_json::Value::Null),
+        "name": candidate.get("name").cloned().unwrap_or(serde_json::Value::Null),
+        "original_title": candidate.get("original_title").cloned().unwrap_or(serde_json::Value::Null),
+        "original_name": candidate.get("original_name").cloned().unwrap_or(serde_json::Value::Null),
+        "release_date": candidate.get("release_date").cloned().unwrap_or(serde_json::Value::Null),
+        "first_air_date": candidate.get("first_air_date").cloned().unwrap_or(serde_json::Value::Null),
+        "overview": candidate
+            .get("overview")
+            .and_then(serde_json::Value::as_str)
+            .map(|value| truncate_text(value, 240))
+            .unwrap_or_default(),
+        "popularity": candidate.get("popularity").cloned().unwrap_or(serde_json::Value::Null),
+        "vote_average": candidate.get("vote_average").cloned().unwrap_or(serde_json::Value::Null),
+    })
 }
 
 impl RpmLimiter {
@@ -2711,6 +3135,62 @@ fn parent_dir_name(path: &str) -> String {
         .unwrap_or_default()
 }
 
+fn path_title_candidates(video: &MetadataVideo) -> Vec<String> {
+    let mut result = Vec::new();
+    let series_title = series_title_from_path(&video.rel_path);
+    if !series_title.is_empty() {
+        result.push(series_title);
+    }
+    let parent = parent_dir_name(&video.rel_path);
+    if !parent.is_empty() {
+        result.push(parent);
+    }
+    for value in bracket_terms(&video.name) {
+        result.push(value);
+    }
+    result
+}
+
+fn series_title_from_path(path: &str) -> String {
+    let parts = path
+        .split(['/', '\\'])
+        .filter(|value| !value.trim().is_empty())
+        .collect::<Vec<_>>();
+    if parts.len() < 2 {
+        return String::new();
+    }
+    for part in parts[..parts.len() - 1].iter().rev() {
+        if !is_season_segment(part) {
+            return normalize_query_text(part);
+        }
+    }
+    String::new()
+}
+
+fn is_season_segment(value: &str) -> bool {
+    Regex::new(r"(?i)^(season[\s._-]*\d{1,2}|s\d{1,2}|第?[零一二两三四五六七八九十\d]{1,3}[季部])$")
+        .expect("valid season segment regex")
+        .is_match(value.trim())
+}
+
+fn is_bare_episode_title(value: &str) -> bool {
+    Regex::new(r"(?i)^(s\d{1,2}e\d{1,3}|e\d{1,3}|episode\s*\d{1,3}|season\s*\d{1,2})$")
+        .expect("valid bare episode regex")
+        .is_match(value.trim())
+}
+
+fn bracket_terms(value: &str) -> Vec<String> {
+    Regex::new(r"[\[【（(]([^\]】）)]+)[\]】）)]")
+        .expect("valid bracket term regex")
+        .captures_iter(value)
+        .filter_map(|caps| {
+            caps.get(1)
+                .map(|matched| normalize_query_text(matched.as_str()))
+        })
+        .filter(|value| !value.is_empty())
+        .collect()
+}
+
 fn has_series_hint(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.contains("season")
@@ -2735,25 +3215,46 @@ fn remove_noise(title: &str) -> String {
         .to_string()
 }
 
+fn split_mixed_title_terms(value: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    let mut current = String::new();
+    let mut current_kind = 0_u8;
+    for ch in value.chars() {
+        let kind = if ('\u{4e00}'..='\u{9fff}').contains(&ch) {
+            1
+        } else if ch.is_ascii_alphanumeric() || ch == '\'' || ch == ' ' {
+            2
+        } else {
+            0
+        };
+        if kind == 0 {
+            if !current.trim().is_empty() {
+                terms.push(normalize_query_text(&current));
+            }
+            current.clear();
+            current_kind = 0;
+            continue;
+        }
+        if current_kind != 0 && current_kind != kind && !current.trim().is_empty() {
+            terms.push(normalize_query_text(&current));
+            current.clear();
+        }
+        current_kind = kind;
+        current.push(ch);
+    }
+    if !current.trim().is_empty() {
+        terms.push(normalize_query_text(&current));
+    }
+    terms
+        .into_iter()
+        .filter(|term| term.len() >= 2 && !is_bare_episode_title(term))
+        .collect()
+}
+
 fn contains_cjk(value: &str) -> bool {
     value
         .chars()
         .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch))
-}
-
-fn unique_strings<const N: usize>(values: [&str; N]) -> Vec<String> {
-    let mut result = Vec::new();
-    for value in values {
-        let value = value.trim();
-        if !value.is_empty()
-            && !result
-                .iter()
-                .any(|item: &String| item.eq_ignore_ascii_case(value))
-        {
-            result.push(value.to_string());
-        }
-    }
-    result
 }
 
 fn normalize_title(value: &str) -> String {
@@ -2762,6 +3263,73 @@ fn normalize_title(value: &str) -> String {
         .filter(|ch| ch.is_alphanumeric() || contains_cjk(&ch.to_string()))
         .flat_map(char::to_lowercase)
         .collect()
+}
+
+fn truncate_text(value: &str, limit: usize) -> String {
+    let mut output = value.chars().take(limit).collect::<String>();
+    if value.chars().count() > limit {
+        output.push_str("...");
+    }
+    output
+}
+
+fn format_reqwest_error(error: &reqwest::Error) -> String {
+    let mut parts = vec![error.to_string()];
+    let mut source = std::error::Error::source(error);
+    while let Some(error) = source {
+        parts.push(error.to_string());
+        source = error.source();
+    }
+    parts.join(" | caused by: ")
+}
+
+fn tmdb_not_found_message(diagnostics: &serde_json::Value) -> String {
+    let status = diagnostics
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("not_found");
+    if status == "skipped" {
+        return diagnostics
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("TMDB lookup skipped")
+            .to_string();
+    }
+    if let Some(error) = diagnostics
+        .get("detail_error")
+        .and_then(serde_json::Value::as_str)
+    {
+        return format!("TMDB detail request failed: {error}");
+    }
+    let candidate_count = diagnostics
+        .get("candidate_count")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let llm_error = diagnostics
+        .pointer("/selection/llm/error")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let fallback_reason = diagnostics
+        .pointer("/selection/fallback/reason")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let first_error = diagnostics
+        .get("errors")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|items| items.first())
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    if candidate_count == 0 {
+        return first_text([
+            first_error,
+            "TMDB returned no candidates for generated queries",
+        ]);
+    }
+    first_text([
+        llm_error,
+        fallback_reason,
+        "TMDB candidates found but none accepted",
+    ])
 }
 
 fn year_from_date(value: &str) -> Option<i64> {
