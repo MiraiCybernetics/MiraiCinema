@@ -1025,8 +1025,7 @@ fn set_player_surface(
 ) -> Result<PlayerCommandResult, String> {
     #[cfg(windows)]
     {
-        let parent = window.hwnd().map_err(|error| error.to_string())?.0 as isize;
-        set_playback_surface(parent, bounds)?;
+        set_player_surface_on_main_thread(window, bounds)?;
         Ok(PlayerCommandResult {
             status: "surface_updated".to_string(),
         })
@@ -1038,6 +1037,27 @@ fn set_player_surface(
         let _ = bounds;
         Err("embedded playback surface is only implemented on Windows".to_string())
     }
+}
+
+#[cfg(windows)]
+fn set_player_surface_on_main_thread(
+    window: tauri::Window,
+    bounds: PlayerSurfaceBounds,
+) -> Result<(), String> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let window_for_task = window.clone();
+    window
+        .run_on_main_thread(move || {
+            let result = window_for_task
+                .hwnd()
+                .map_err(|error| error.to_string())
+                .and_then(|hwnd| set_playback_surface(hwnd.0 as isize, bounds));
+            let _ = sender.send(result);
+        })
+        .map_err(|error| error.to_string())?;
+    receiver
+        .recv_timeout(Duration::from_secs(3))
+        .map_err(|_| "timed out while updating playback surface".to_string())?
 }
 
 #[tauri::command]
