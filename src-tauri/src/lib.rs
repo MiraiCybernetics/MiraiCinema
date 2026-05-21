@@ -260,10 +260,26 @@ fn get_settings() -> Result<AppSettings, String> {
 
 #[tauri::command]
 fn save_settings(settings: AppSettings) -> Result<AppSettings, String> {
+    save_and_apply_settings(settings, false)
+}
+
+fn save_and_apply_settings(
+    settings: AppSettings,
+    force_network_reset: bool,
+) -> Result<AppSettings, String> {
     let conn = open_database()?;
+    let previous = load_settings(&conn).ok();
     save_settings_to_db(&conn, &settings).map_err(|error| error.to_string())?;
     let settings = load_settings(&conn).map_err(|error| error.to_string())?;
     apply_external_proxy_settings(&settings);
+    if force_network_reset
+        || previous
+            .as_ref()
+            .map(|previous| proxy_settings_changed(previous, &settings))
+            .unwrap_or(false)
+    {
+        reset_external_network_runtime()?;
+    }
     Ok(settings)
 }
 
@@ -275,12 +291,7 @@ async fn reload_proxy(settings: AppSettings) -> Result<AppSettings, String> {
 }
 
 fn reload_proxy_blocking(settings: AppSettings) -> Result<AppSettings, String> {
-    let conn = open_database()?;
-    save_settings_to_db(&conn, &settings).map_err(|error| error.to_string())?;
-    let settings = load_settings(&conn).map_err(|error| error.to_string())?;
-    apply_external_proxy_settings(&settings);
-    reset_rclone_bridge_runtime()?;
-    Ok(settings)
+    save_and_apply_settings(settings, true)
 }
 
 #[tauri::command]
@@ -943,6 +954,12 @@ fn apply_external_proxy_settings(settings: &AppSettings) {
     } else {
         clear_proxy_env();
     }
+}
+
+fn proxy_settings_changed(previous: &AppSettings, current: &AppSettings) -> bool {
+    previous.manual_proxy_url.trim() != current.manual_proxy_url.trim()
+        || setting_enabled(&previous.system_proxy_enabled)
+            != setting_enabled(&current.system_proxy_enabled)
 }
 
 fn setting_enabled(value: &str) -> bool {
@@ -1781,6 +1798,10 @@ fn call_rclone_start_stream_server(
 
 fn call_rclone_reset(bridge_path: &Path) -> Result<String, String> {
     with_rclone_bridge(bridge_path, |bridge| unsafe { bridge.call_reset() })
+}
+
+fn reset_external_network_runtime() -> Result<(), String> {
+    reset_rclone_bridge_runtime()
 }
 
 fn reset_rclone_bridge_runtime() -> Result<(), String> {

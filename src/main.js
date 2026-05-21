@@ -191,14 +191,14 @@ async function saveSettings() {
 async function reloadProxy() {
   els.reloadProxyBtn.disabled = true;
   els.saveSettingsBtn.disabled = true;
-  els.settingsState.textContent = "正在重载代理";
+  els.settingsState.textContent = "正在重载网络代理";
   try {
     const settings = await tauriInvoke("reload_proxy", {
       settings: settingsPayload(),
     });
     fillSettings(settings);
     runtimePrepared = false;
-    els.settingsState.textContent = "代理已重载";
+    els.settingsState.textContent = "网络代理已重载";
   } catch (error) {
     els.settingsState.textContent = error.message || String(error);
   } finally {
