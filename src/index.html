@@ -95,7 +95,7 @@
             </label>
           </div>
           <div class="settings-actions">
-            <button id="scanBtn" type="button">扫描视频</button>
+            <button id="scanBtn" type="button">扫描视频（不刷新元数据）</button>
             <span id="scanState">等待扫描</span>
           </div>
           <section id="scanJobPanel" class="job-panel hidden" aria-label="扫描进度">
@@ -145,6 +145,19 @@
               Metadata Workers
               <input id="metadataWorkers" autocomplete="off" inputmode="numeric" />
             </label>
+          </div>
+          <div class="metadata-runner">
+            <div class="metadata-options">
+              <label class="check-row">
+                <input id="metadataFull" type="checkbox" />
+                <span>全量</span>
+              </label>
+              <label class="check-row">
+                <input id="metadataMissingOnly" type="checkbox" checked />
+                <span>仅扫描缺失和错误</span>
+              </label>
+            </div>
+            <button id="metadataBtn" type="button">刷新元数据</button>
           </div>
         </section>
 

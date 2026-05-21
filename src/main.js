@@ -49,6 +49,9 @@ const els = {
   scanJobProgress: document.querySelector("#scanJobProgress"),
   scanJobLog: document.querySelector("#scanJobLog"),
   cancelScanBtn: document.querySelector("#cancelScanBtn"),
+  metadataBtn: document.querySelector("#metadataBtn"),
+  metadataFull: document.querySelector("#metadataFull"),
+  metadataMissingOnly: document.querySelector("#metadataMissingOnly"),
   settingsState: document.querySelector("#settingsState"),
   libraryMeta: document.querySelector("#libraryMeta"),
   searchInput: document.querySelector("#searchInput"),
@@ -232,8 +235,30 @@ async function scanVideos() {
   }
 }
 
+async function refreshMetadata() {
+  setScanBusy(true);
+  els.scanState.textContent = "元数据任务已提交";
+  try {
+    const snapshot = await tauriInvoke("start_metadata_refresh", {
+      settings: settingsPayload(),
+      options: {
+        full: els.metadataFull.checked,
+        missingOnly: els.metadataMissingOnly.checked,
+      },
+    });
+    renderScanJob(snapshot);
+    await pollScanJobUntilDone();
+  } catch (error) {
+    els.scanState.textContent = error.message || String(error);
+    setScanBusy(false);
+  }
+}
+
 function setScanBusy(busy) {
   els.scanBtn.disabled = busy;
+  els.metadataBtn.disabled = busy;
+  els.metadataFull.disabled = busy;
+  els.metadataMissingOnly.disabled = busy;
   els.saveSettingsBtn.disabled = busy;
   els.reloadProxyBtn.disabled = busy;
   els.cancelScanBtn.disabled = !busy;
@@ -262,7 +287,10 @@ function renderScanJob(snapshot) {
   setScanBusy(job.status === "running" || job.status === "canceling");
 
   if (job.status === "done") {
-    els.scanState.textContent = scanSummaryMessage(job.summary || {});
+    els.scanState.textContent =
+      job.kind === "metadata"
+        ? metadataSummaryMessage(job.summary || {})
+        : scanSummaryMessage(job.summary || {});
   } else if (job.status === "error") {
     els.scanState.textContent = job.message || "扫描任务失败";
   } else if (job.status === "canceled") {
@@ -295,6 +323,11 @@ async function pollScanJobUntilDone() {
 function scanSummaryMessage(result) {
   const truncated = result.truncated ? "，结果已截断" : "";
   return `已索引 ${result.indexed || 0} 个视频，跳过 ${result.skipped || 0} 项，移除 ${result.removed || 0} 项${truncated}`;
+}
+
+function metadataSummaryMessage(result) {
+  const failed = result.metadata_failed ? `，失败 ${result.metadata_failed} 个` : "";
+  return `元数据完成 ${result.metadata_done || 0}/${result.metadata_total || 0} 个${failed}`;
 }
 
 async function cancelScanJob() {
@@ -1336,7 +1369,22 @@ els.refreshBtn.addEventListener("click", refreshStatus);
 els.saveSettingsBtn.addEventListener("click", saveSettings);
 els.reloadProxyBtn.addEventListener("click", reloadProxy);
 els.scanBtn.addEventListener("click", scanVideos);
+els.metadataBtn.addEventListener("click", refreshMetadata);
 els.cancelScanBtn.addEventListener("click", cancelScanJob);
+els.metadataFull.addEventListener("change", () => {
+  if (els.metadataFull.checked) {
+    els.metadataMissingOnly.checked = false;
+  } else if (!els.metadataMissingOnly.checked) {
+    els.metadataMissingOnly.checked = true;
+  }
+});
+els.metadataMissingOnly.addEventListener("change", () => {
+  if (els.metadataMissingOnly.checked) {
+    els.metadataFull.checked = false;
+  } else if (!els.metadataFull.checked) {
+    els.metadataMissingOnly.checked = true;
+  }
+});
 for (const tab of els.pageTabs) {
   tab.addEventListener("click", () => setPage(tab.dataset.page));
 }

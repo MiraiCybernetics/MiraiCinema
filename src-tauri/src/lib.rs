@@ -1,4 +1,6 @@
 use libloading::Library;
+use regex::Regex;
+use reqwest::blocking::Client;
 use rusqlite::{params_from_iter, Connection};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -86,6 +88,16 @@ struct ScanResult {
     skipped: usize,
     removed: usize,
     truncated: bool,
+    metadata_total: usize,
+    metadata_done: usize,
+    metadata_failed: usize,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MetadataRefreshOptions {
+    full: bool,
+    missing_only: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -238,6 +250,77 @@ struct PlaybackVideo {
     id: i64,
     title: String,
     rel_path: String,
+}
+
+#[derive(Clone)]
+struct MetadataVideo {
+    id: i64,
+    name: String,
+    rel_path: String,
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+struct ParsedMetadata {
+    media_type: String,
+    title: String,
+    original_title: String,
+    chinese_title: String,
+    year: Option<i64>,
+    season: Option<i64>,
+    episode: Option<i64>,
+    episode_title: String,
+    confidence: serde_json::Value,
+    parser: String,
+    parser_error: String,
+}
+
+struct SourceMetadata {
+    source: String,
+    source_id: String,
+    title: String,
+    chinese_title: String,
+    original_title: String,
+    release_year: Option<i64>,
+    poster_url: String,
+    overview: String,
+    cast: Vec<String>,
+    raw: serde_json::Value,
+}
+
+struct MetadataUpdate {
+    media_type: String,
+    parsed_title: String,
+    parsed_year: Option<i64>,
+    season_number: Option<i64>,
+    episode_number: Option<i64>,
+    episode_title: String,
+    display_title: String,
+    chinese_title: String,
+    original_title: String,
+    release_year: Option<i64>,
+    poster_url: String,
+    overview: String,
+    cast_json: String,
+    metadata_source: String,
+    metadata_id: String,
+    metadata_status: String,
+    metadata_error: String,
+    metadata_json: String,
+    enriched_at: String,
+}
+
+struct MetadataConfig {
+    llm_api_key: String,
+    llm_base_url: String,
+    llm_model: String,
+    llm_rpm: u64,
+    tmdb_api_key: String,
+    tmdb_language: String,
+}
+
+struct RpmLimiter {
+    interval: Duration,
+    next_at: Mutex<Instant>,
 }
 
 const VIDEO_EXTENSIONS: &[&str] = &[
@@ -555,6 +638,50 @@ fn start_scan_videos(settings: AppSettings) -> Result<ScanJobSnapshot, String> {
 }
 
 #[tauri::command]
+fn start_metadata_refresh(
+    settings: AppSettings,
+    options: MetadataRefreshOptions,
+) -> Result<ScanJobSnapshot, String> {
+    let job_id = scan_marker();
+    let full = options.full || !options.missing_only;
+    let title = if full {
+        "刷新全部元数据"
+    } else {
+        "刷新缺失/错误元数据"
+    };
+    let job = ScanJob {
+        id: job_id.clone(),
+        kind: "metadata".to_string(),
+        title: title.to_string(),
+        status: "running".to_string(),
+        phase: "starting".to_string(),
+        message: "元数据任务已启动".to_string(),
+        done: 0,
+        total: 0,
+        percent: 0,
+        summary: None,
+        logs: vec!["元数据任务已启动".to_string()],
+        started_at: job_id.clone(),
+        finished_at: String::new(),
+        bridge_task_id: None,
+    };
+    {
+        let mut guard = scan_job_lock()?;
+        if guard
+            .as_ref()
+            .is_some_and(|current| matches!(current.status.as_str(), "running" | "canceling"))
+        {
+            return Err("已有后台任务正在运行，请等待完成或终止。".to_string());
+        }
+        *guard = Some(job);
+    }
+
+    let worker_id = job_id.clone();
+    tauri::async_runtime::spawn_blocking(move || run_metadata_job(worker_id, settings, full));
+    scan_job_status()
+}
+
+#[tauri::command]
 fn scan_job_status() -> Result<ScanJobSnapshot, String> {
     let guard = scan_job_lock()?;
     Ok(snapshot_from_job(guard.as_ref()))
@@ -621,6 +748,51 @@ fn run_scan_job(job_id: String, settings: AppSettings) {
                 job.message = "扫描任务已终止".to_string();
                 job.finished_at = scan_marker();
                 append_scan_log(job, "扫描任务已终止");
+            });
+        }
+        Err(error) => {
+            let _ = update_scan_job(&job_id, |job| {
+                if job.status == "canceled" {
+                    return;
+                }
+                job.status = "error".to_string();
+                job.phase = "error".to_string();
+                job.message = error.clone();
+                job.finished_at = scan_marker();
+                append_scan_log(job, &format!("失败：{error}"));
+            });
+        }
+    }
+}
+
+fn run_metadata_job(job_id: String, settings: AppSettings, full: bool) {
+    let result = metadata_job_blocking(&job_id, settings, full);
+    match result {
+        Ok(summary) => {
+            let _ = update_scan_job(&job_id, |job| {
+                if job.status == "canceled" {
+                    return;
+                }
+                job.status = "done".to_string();
+                job.phase = "done".to_string();
+                job.message = "元数据任务完成".to_string();
+                job.done = job.total;
+                job.percent = 100;
+                job.summary = Some(summary);
+                job.finished_at = scan_marker();
+                append_scan_log(job, "元数据任务完成");
+            });
+        }
+        Err(error) if error == "scan canceled" => {
+            let _ = update_scan_job(&job_id, |job| {
+                if job.status == "canceled" {
+                    return;
+                }
+                job.status = "canceled".to_string();
+                job.phase = "canceled".to_string();
+                job.message = "元数据任务已终止".to_string();
+                job.finished_at = scan_marker();
+                append_scan_log(job, "元数据任务已终止");
             });
         }
         Err(error) => {
@@ -732,6 +904,93 @@ fn scan_videos_job_blocking(job_id: &str, settings: AppSettings) -> Result<ScanR
             });
         },
     )
+}
+
+fn metadata_job_blocking(
+    job_id: &str,
+    settings: AppSettings,
+    full: bool,
+) -> Result<ScanResult, String> {
+    let conn = open_database()?;
+    save_settings_to_db(&conn, &settings).map_err(|error| error.to_string())?;
+    apply_external_proxy_settings(&settings);
+    if settings.remote_path.trim().is_empty() {
+        return Err("remote path is required".to_string());
+    }
+
+    let videos = videos_for_metadata(&conn, &settings.remote_path, full)?;
+    let total = videos.len();
+    let config = metadata_config_from_settings(&settings);
+    let client = Client::builder()
+        .timeout(Duration::from_secs(25))
+        .user_agent("MiraiCinema/0.1 local metadata indexer")
+        .build()
+        .map_err(|error| error.to_string())?;
+    let limiter = RpmLimiter::new(config.llm_rpm);
+    let mut done = 0;
+    let mut failed = 0;
+
+    update_scan_job(job_id, |job| {
+        job.phase = "metadata".to_string();
+        job.total = total;
+        job.done = 0;
+        job.percent = 0;
+        job.message = if full {
+            format!("准备刷新全部 {total} 个视频的元数据")
+        } else {
+            format!("准备刷新缺失/错误的 {total} 个视频元数据")
+        };
+        append_scan_log(job, &job.message.clone());
+    })?;
+
+    for (index, video) in videos.iter().enumerate() {
+        ensure_scan_not_canceled(job_id)?;
+        update_scan_job(job_id, |job| {
+            job.phase = "metadata".to_string();
+            job.done = index;
+            job.total = total;
+            job.percent = percent(index, total);
+            job.message = format!("正在刷新元数据 {}/{}：{}", index + 1, total, video.name);
+        })?;
+
+        match enrich_video_metadata(video, &config, &client, &limiter) {
+            Ok(update) => {
+                let status = update.metadata_status.clone();
+                update_video_metadata(&conn, video.id, &update)?;
+                if status == "error" {
+                    failed += 1;
+                } else {
+                    done += 1;
+                }
+            }
+            Err(error) => {
+                failed += 1;
+                update_video_metadata_error(&conn, video.id, &error)?;
+                update_scan_job(job_id, |job| {
+                    append_scan_log(job, &format!("失败：{}：{error}", video.name));
+                })?;
+            }
+        }
+    }
+
+    update_scan_job(job_id, |job| {
+        job.done = total;
+        job.total = total;
+        job.percent = 100;
+        job.message = format!("元数据完成 {done}/{total} 个，失败 {failed} 个");
+    })?;
+
+    Ok(ScanResult {
+        remote_path: settings.remote_path,
+        scanned: 0,
+        indexed: 0,
+        skipped: 0,
+        removed: 0,
+        truncated: false,
+        metadata_total: total,
+        metadata_done: done,
+        metadata_failed: failed,
+    })
 }
 
 fn scan_job_lock() -> Result<std::sync::MutexGuard<'static, Option<ScanJob>>, String> {
@@ -1581,7 +1840,807 @@ where
         skipped,
         removed,
         truncated: listing.truncated,
+        metadata_total: 0,
+        metadata_done: 0,
+        metadata_failed: 0,
     })
+}
+
+fn videos_for_metadata(
+    conn: &Connection,
+    remote_path: &str,
+    full: bool,
+) -> Result<Vec<MetadataVideo>, String> {
+    let where_status = if full {
+        ""
+    } else {
+        "AND (metadata_status = '' OR metadata_status IN ('pending', 'error'))"
+    };
+    let sql = format!(
+        r#"
+        SELECT id, name, rel_path
+        FROM videos
+        WHERE remote_path = ? {where_status}
+        ORDER BY rel_path
+        "#
+    );
+    let mut statement = conn.prepare(&sql).map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map([remote_path], |row| {
+            Ok(MetadataVideo {
+                id: row.get("id")?,
+                name: row.get("name")?,
+                rel_path: row.get("rel_path")?,
+            })
+        })
+        .map_err(|error| error.to_string())?;
+    let mut videos = Vec::new();
+    for row in rows {
+        videos.push(row.map_err(|error| error.to_string())?);
+    }
+    Ok(videos)
+}
+
+fn metadata_config_from_settings(settings: &AppSettings) -> MetadataConfig {
+    MetadataConfig {
+        llm_api_key: settings.llm_api_key.trim().to_string(),
+        llm_base_url: if settings.llm_base_url.trim().is_empty() {
+            "https://dashscope.aliyuncs.com/compatible-mode/v1".to_string()
+        } else {
+            settings
+                .llm_base_url
+                .trim()
+                .trim_end_matches('/')
+                .to_string()
+        },
+        llm_model: if settings.llm_model.trim().is_empty() {
+            "qwen3.6-plus".to_string()
+        } else {
+            settings.llm_model.trim().to_string()
+        },
+        llm_rpm: settings.llm_rpm.trim().parse::<u64>().unwrap_or(60).max(1),
+        tmdb_api_key: settings.tmdb_api_key.trim().to_string(),
+        tmdb_language: if settings.tmdb_language.trim().is_empty() {
+            "zh-CN".to_string()
+        } else {
+            settings.tmdb_language.trim().to_string()
+        },
+    }
+}
+
+fn enrich_video_metadata(
+    video: &MetadataVideo,
+    config: &MetadataConfig,
+    client: &Client,
+    limiter: &RpmLimiter,
+) -> Result<MetadataUpdate, String> {
+    let parsed = parse_with_llm(video, config, client, limiter);
+    let source = if config.tmdb_api_key.trim().is_empty() {
+        None
+    } else {
+        search_tmdb(&parsed, config, client)
+    };
+    Ok(metadata_update_from_parts(video, parsed, source))
+}
+
+fn metadata_update_from_parts(
+    video: &MetadataVideo,
+    parsed: ParsedMetadata,
+    source: Option<SourceMetadata>,
+) -> MetadataUpdate {
+    let now = scan_marker();
+    let mut media_type = parsed.media_type.clone();
+    if media_type == "other" && (parsed.season.is_some() || parsed.episode.is_some()) {
+        media_type = "tv".to_string();
+    }
+    let mut metadata_json = serde_json::json!({ "parsed": parsed });
+    let mut update = MetadataUpdate {
+        media_type,
+        parsed_title: metadata_json["parsed"]["title"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        parsed_year: metadata_json["parsed"]["year"].as_i64(),
+        season_number: metadata_json["parsed"]["season"].as_i64(),
+        episode_number: metadata_json["parsed"]["episode"].as_i64(),
+        episode_title: metadata_json["parsed"]["episode_title"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        display_title: first_text([
+            metadata_json["parsed"]["title"]
+                .as_str()
+                .unwrap_or_default(),
+            video.name.as_str(),
+        ]),
+        chinese_title: metadata_json["parsed"]["chinese_title"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        original_title: metadata_json["parsed"]["original_title"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        release_year: metadata_json["parsed"]["year"].as_i64(),
+        poster_url: String::new(),
+        overview: String::new(),
+        cast_json: "[]".to_string(),
+        metadata_source: String::new(),
+        metadata_id: String::new(),
+        metadata_status: "not_found".to_string(),
+        metadata_error: String::new(),
+        metadata_json: String::new(),
+        enriched_at: now,
+    };
+
+    if let Some(source) = source {
+        metadata_json["source"] = source.raw.clone();
+        update.display_title = first_text([source.title.as_str(), update.display_title.as_str()]);
+        update.chinese_title =
+            first_text([source.chinese_title.as_str(), update.chinese_title.as_str()]);
+        update.original_title = first_text([
+            source.original_title.as_str(),
+            update.original_title.as_str(),
+        ]);
+        update.release_year = source.release_year.or(update.release_year);
+        update.poster_url = source.poster_url;
+        update.overview = source.overview;
+        update.cast_json = serde_json::to_string(&source.cast).unwrap_or_else(|_| "[]".to_string());
+        update.metadata_source = source.source;
+        update.metadata_id = source.source_id;
+        update.metadata_status = "done".to_string();
+    }
+    update.metadata_json = metadata_json.to_string();
+    update
+}
+
+fn update_video_metadata(
+    conn: &Connection,
+    id: i64,
+    update: &MetadataUpdate,
+) -> Result<(), String> {
+    conn.execute(
+        r#"
+        UPDATE videos SET
+            media_type = ?,
+            parsed_title = ?,
+            parsed_year = ?,
+            season_number = ?,
+            episode_number = ?,
+            episode_title = ?,
+            display_title = ?,
+            chinese_title = ?,
+            original_title = ?,
+            release_year = ?,
+            poster_url = ?,
+            overview = ?,
+            cast_json = ?,
+            metadata_source = ?,
+            metadata_id = ?,
+            metadata_status = ?,
+            metadata_error = ?,
+            metadata_json = ?,
+            enriched_at = ?
+        WHERE id = ?
+        "#,
+        rusqlite::params![
+            &update.media_type,
+            &update.parsed_title,
+            update.parsed_year,
+            update.season_number,
+            update.episode_number,
+            &update.episode_title,
+            &update.display_title,
+            &update.chinese_title,
+            &update.original_title,
+            update.release_year,
+            &update.poster_url,
+            &update.overview,
+            &update.cast_json,
+            &update.metadata_source,
+            &update.metadata_id,
+            &update.metadata_status,
+            &update.metadata_error,
+            &update.metadata_json,
+            &update.enriched_at,
+            id,
+        ],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn update_video_metadata_error(conn: &Connection, id: i64, error: &str) -> Result<(), String> {
+    conn.execute(
+        "UPDATE videos SET metadata_status = 'error', metadata_error = ?, enriched_at = ? WHERE id = ?",
+        (error, scan_marker(), id),
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn parse_with_llm(
+    video: &MetadataVideo,
+    config: &MetadataConfig,
+    client: &Client,
+    limiter: &RpmLimiter,
+) -> ParsedMetadata {
+    let fallback = parse_with_regex(video);
+    if config.llm_api_key.trim().is_empty() {
+        return fallback;
+    }
+    limiter.wait();
+    let endpoint = format!("{}/responses", config.llm_base_url.trim_end_matches('/'));
+    let prompt = serde_json::json!({
+        "file_name": video.name,
+        "relative_path": video.rel_path,
+        "fallback_parse": fallback,
+    });
+    let body = serde_json::json!({
+        "model": config.llm_model,
+        "input": [
+            {
+                "role": "system",
+                "content": "你是影视文件名解析器。只返回一个 JSON 对象，不要解释。字段：media_type(movie/tv/other), title, original_title, chinese_title, year, season, episode, episode_title, confidence。无法判断的字段用 null 或空字符串。不要把清晰度、字幕组、编码、网站名当作标题。"
+            },
+            {
+                "role": "user",
+                "content": prompt.to_string()
+            }
+        ]
+    });
+    match client
+        .post(endpoint)
+        .bearer_auth(&config.llm_api_key)
+        .json(&body)
+        .send()
+        .and_then(|response| response.error_for_status())
+        .and_then(|response| response.json::<serde_json::Value>())
+    {
+        Ok(value) => {
+            let text = value
+                .get("output_text")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+                .or_else(|| extract_response_text(&value))
+                .unwrap_or_default();
+            let mut parsed = parse_json_object(&text)
+                .map(parsed_from_value)
+                .map(normalize_parse)
+                .unwrap_or_else(|| fallback.clone());
+            parsed.parser = "llm".to_string();
+            parsed
+        }
+        Err(error) => ParsedMetadata {
+            parser_error: error.to_string(),
+            ..fallback
+        },
+    }
+}
+
+fn parse_with_regex(video: &MetadataVideo) -> ParsedMetadata {
+    let stem = file_stem(&video.name);
+    let bracket_re = Regex::new(r"[\[\(【（].*?[\]\)】）]").expect("valid bracket regex");
+    let space_re = Regex::new(r"\s+").expect("valid whitespace regex");
+    let year_re = Regex::new(r"\b(19\d{2}|20\d{2})\b").expect("valid year regex");
+    let se_re = Regex::new(r"(?i)s(\d{1,2})[\s._-]*e(\d{1,3})|(\d{1,2})x(\d{1,3})")
+        .expect("valid season episode regex");
+    let ep_re = Regex::new(r"(?i)(?:^|[\s._-])(?:e|ep|episode)?(\d{1,3})(?:$|[\s._-])")
+        .expect("valid episode regex");
+    let mut cleaned = bracket_re.replace_all(&stem, " ").to_string();
+    cleaned = cleaned.replace('_', " ").replace('.', " ");
+    cleaned = space_re.replace_all(&cleaned, " ").trim().to_string();
+
+    let year_match = year_re.find(&cleaned);
+    let year = year_match.and_then(|m| m.as_str().parse::<i64>().ok());
+    let se_caps = se_re.captures(&cleaned);
+    let (season, episode, se_start, se_end) = if let Some(caps) = se_caps {
+        let season = caps
+            .get(1)
+            .or_else(|| caps.get(3))
+            .and_then(|m| m.as_str().parse::<i64>().ok());
+        let episode = caps
+            .get(2)
+            .or_else(|| caps.get(4))
+            .and_then(|m| m.as_str().parse::<i64>().ok());
+        let whole = caps.get(0);
+        (
+            season,
+            episode,
+            whole.map(|m| m.start()).unwrap_or(cleaned.len()),
+            whole.map(|m| m.end()).unwrap_or(cleaned.len()),
+        )
+    } else {
+        (None, None, cleaned.len(), cleaned.len())
+    };
+    let series_hint = has_series_hint(&video.rel_path);
+    let episode = episode.or_else(|| {
+        if series_hint {
+            ep_re
+                .captures(&cleaned)
+                .and_then(|caps| caps.get(1))
+                .and_then(|m| m.as_str().parse::<i64>().ok())
+        } else {
+            None
+        }
+    });
+    let season = season.or_else(|| if episode.is_some() { Some(1) } else { None });
+
+    let split_at = [year_match.map(|m| m.start()), Some(se_start)]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(cleaned.len());
+    let mut title = remove_noise(cleaned[..split_at].trim_matches([' ', '-', '.', '_']));
+    if title.is_empty() && series_hint {
+        title = parent_dir_name(&video.rel_path);
+    }
+    if title.is_empty() {
+        title = stem;
+    }
+    let episode_title = if se_end < cleaned.len() {
+        cleaned[se_end..]
+            .trim_matches([' ', '-', '.', '_'])
+            .to_string()
+    } else {
+        String::new()
+    };
+    normalize_parse(ParsedMetadata {
+        media_type: if season.is_some() || episode.is_some() || series_hint {
+            "tv".to_string()
+        } else {
+            "movie".to_string()
+        },
+        title: title.clone(),
+        original_title: String::new(),
+        chinese_title: if contains_cjk(&title) {
+            title
+        } else {
+            String::new()
+        },
+        year,
+        season,
+        episode,
+        episode_title,
+        confidence: serde_json::json!(0.45),
+        parser: "regex".to_string(),
+        parser_error: String::new(),
+    })
+}
+
+fn normalize_parse(value: ParsedMetadata) -> ParsedMetadata {
+    let media_type = match value.media_type.trim().to_ascii_lowercase().as_str() {
+        "movie" => "movie",
+        "tv" => "tv",
+        _ => "other",
+    };
+    ParsedMetadata {
+        media_type: media_type.to_string(),
+        title: value.title.trim().to_string(),
+        original_title: value.original_title.trim().to_string(),
+        chinese_title: value.chinese_title.trim().to_string(),
+        year: value.year,
+        season: value.season,
+        episode: value.episode,
+        episode_title: value.episode_title.trim().to_string(),
+        confidence: value.confidence,
+        parser: value.parser,
+        parser_error: value.parser_error,
+    }
+}
+
+fn parsed_from_value(value: serde_json::Value) -> ParsedMetadata {
+    let object = value.as_object();
+    let text = |key: &str| {
+        object
+            .and_then(|map| map.get(key))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let integer = |key: &str| {
+        object.and_then(|map| map.get(key)).and_then(|value| {
+            value.as_i64().or_else(|| {
+                value
+                    .as_str()
+                    .and_then(|text| text.trim().parse::<i64>().ok())
+            })
+        })
+    };
+    ParsedMetadata {
+        media_type: text("media_type"),
+        title: text("title"),
+        original_title: text("original_title"),
+        chinese_title: text("chinese_title"),
+        year: integer("year"),
+        season: integer("season"),
+        episode: integer("episode"),
+        episode_title: text("episode_title"),
+        confidence: object
+            .and_then(|map| map.get("confidence"))
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!(0)),
+        parser: text("parser"),
+        parser_error: text("parser_error"),
+    }
+}
+
+fn parse_json_object(text: &str) -> Option<serde_json::Value> {
+    let mut text = text.trim();
+    if text.starts_with("```") {
+        text = text
+            .trim_start_matches("```json")
+            .trim_start_matches("```")
+            .trim();
+        text = text.trim_end_matches("```").trim();
+    }
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .or_else(|| {
+            let start = text.find('{')?;
+            let end = text.rfind('}')?;
+            serde_json::from_str::<serde_json::Value>(&text[start..=end]).ok()
+        })
+}
+
+fn extract_response_text(value: &serde_json::Value) -> Option<String> {
+    let output = value.get("output")?.as_array()?;
+    for item in output {
+        let content = item.get("content")?.as_array()?;
+        for part in content {
+            if let Some(text) = part.get("text").and_then(serde_json::Value::as_str) {
+                return Some(text.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn search_tmdb(
+    parsed: &ParsedMetadata,
+    config: &MetadataConfig,
+    client: &Client,
+) -> Option<SourceMetadata> {
+    let queries = unique_strings([
+        parsed.chinese_title.as_str(),
+        parsed.title.as_str(),
+        parsed.original_title.as_str(),
+    ]);
+    if queries.is_empty() {
+        return None;
+    }
+    let mut candidates = Vec::new();
+    for query in queries {
+        match parsed.media_type.as_str() {
+            "tv" => candidates.extend(tmdb_search("tv", &query, None, config, client)),
+            "movie" => candidates.extend(tmdb_search("movie", &query, parsed.year, config, client)),
+            _ => {
+                candidates.extend(tmdb_search("movie", &query, parsed.year, config, client));
+                candidates.extend(tmdb_search("tv", &query, None, config, client));
+            }
+        }
+    }
+    let best = pick_tmdb_candidate(&candidates, parsed)?;
+    let kind = best
+        .get("media_type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("movie");
+    let id = best.get("id")?.as_i64()?;
+    let detail = tmdb_get(
+        &format!("/{kind}/{id}"),
+        &[("append_to_response", "credits".to_string())],
+        config,
+        client,
+    )?;
+    let (title, original_title, date) = if kind == "tv" {
+        (
+            json_string(&detail, "name"),
+            json_string(&detail, "original_name"),
+            json_string(&detail, "first_air_date"),
+        )
+    } else {
+        (
+            json_string(&detail, "title"),
+            json_string(&detail, "original_title"),
+            json_string(&detail, "release_date"),
+        )
+    };
+    let poster_path = json_string(&detail, "poster_path");
+    let cast = detail
+        .get("credits")
+        .and_then(|value| value.get("cast"))
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("name").and_then(serde_json::Value::as_str))
+                .take(12)
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Some(SourceMetadata {
+        source: "tmdb".to_string(),
+        source_id: format!("tmdb:{kind}:{id}"),
+        title: title.clone(),
+        chinese_title: if contains_cjk(&title) {
+            title.clone()
+        } else {
+            String::new()
+        },
+        original_title,
+        release_year: year_from_date(&date),
+        poster_url: if poster_path.is_empty() {
+            String::new()
+        } else {
+            format!("https://image.tmdb.org/t/p/w500{poster_path}")
+        },
+        overview: json_string(&detail, "overview"),
+        cast,
+        raw: detail,
+    })
+}
+
+fn tmdb_search(
+    kind: &str,
+    query: &str,
+    year: Option<i64>,
+    config: &MetadataConfig,
+    client: &Client,
+) -> Vec<serde_json::Value> {
+    let mut params = vec![
+        ("query", query.to_string()),
+        ("include_adult", "false".to_string()),
+    ];
+    if let Some(year) = year {
+        params.push((
+            if kind == "tv" {
+                "first_air_date_year"
+            } else {
+                "year"
+            },
+            year.to_string(),
+        ));
+    }
+    let Some(data) = tmdb_get(&format!("/search/{kind}"), &params, config, client) else {
+        return Vec::new();
+    };
+    data.get("results")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .cloned()
+                .map(|mut item| {
+                    if let Some(object) = item.as_object_mut() {
+                        object.insert(
+                            "media_type".to_string(),
+                            serde_json::Value::String(kind.to_string()),
+                        );
+                    }
+                    item
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn tmdb_get(
+    path: &str,
+    params: &[(&str, String)],
+    config: &MetadataConfig,
+    client: &Client,
+) -> Option<serde_json::Value> {
+    let url = format!("https://api.themoviedb.org/3{path}");
+    let mut request = client
+        .get(url)
+        .query(&[("language", &config.tmdb_language)]);
+    for (key, value) in params {
+        request = request.query(&[(*key, value)]);
+    }
+    if looks_like_bearer(&config.tmdb_api_key) {
+        request = request.bearer_auth(&config.tmdb_api_key);
+    } else {
+        request = request.query(&[("api_key", &config.tmdb_api_key)]);
+    }
+    request
+        .send()
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json::<serde_json::Value>()
+        .ok()
+}
+
+fn pick_tmdb_candidate(
+    candidates: &[serde_json::Value],
+    parsed: &ParsedMetadata,
+) -> Option<serde_json::Value> {
+    let target_titles = unique_strings([
+        parsed.title.as_str(),
+        parsed.chinese_title.as_str(),
+        parsed.original_title.as_str(),
+    ]);
+    let target_norms = target_titles
+        .iter()
+        .map(|title| normalize_title(title))
+        .filter(|title| !title.is_empty())
+        .collect::<Vec<_>>();
+    candidates
+        .iter()
+        .cloned()
+        .max_by_key(|candidate| {
+            let title = first_text([
+                candidate
+                    .get("title")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default(),
+                candidate
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default(),
+            ]);
+            let original = first_text([
+                candidate
+                    .get("original_title")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default(),
+                candidate
+                    .get("original_name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default(),
+            ]);
+            let candidate_norms = [normalize_title(&title), normalize_title(&original)];
+            let mut score = 0_i64;
+            for target in &target_norms {
+                if candidate_norms.iter().any(|value| value == target) {
+                    score += 45;
+                } else if candidate_norms
+                    .iter()
+                    .any(|value| !target.is_empty() && value.contains(target))
+                {
+                    score += 18;
+                }
+            }
+            let year = year_from_date(&first_text([
+                candidate
+                    .get("release_date")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default(),
+                candidate
+                    .get("first_air_date")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default(),
+            ]));
+            if parsed.media_type != "tv" && parsed.year.is_some() && parsed.year == year {
+                score += 25;
+            }
+            score
+        })
+        .filter(|candidate| {
+            let title = first_text([
+                candidate
+                    .get("title")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default(),
+                candidate
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default(),
+            ]);
+            let norm = normalize_title(&title);
+            target_norms
+                .iter()
+                .any(|target| norm.contains(target) || target == &norm)
+        })
+}
+
+impl RpmLimiter {
+    fn new(rpm: u64) -> Self {
+        Self {
+            interval: Duration::from_secs_f64(60.0 / rpm.max(1) as f64),
+            next_at: Mutex::new(Instant::now()),
+        }
+    }
+
+    fn wait(&self) {
+        let delay = {
+            let mut next_at = self.next_at.lock().expect("rpm limiter lock poisoned");
+            let now = Instant::now();
+            let delay = next_at.saturating_duration_since(now);
+            *next_at = (*next_at).max(now) + self.interval;
+            delay
+        };
+        if !delay.is_zero() {
+            thread::sleep(delay);
+        }
+    }
+}
+
+fn file_stem(name: &str) -> String {
+    let file = file_name(name);
+    file.rsplit_once('.')
+        .map(|(stem, _)| stem)
+        .unwrap_or(file.as_str())
+        .to_string()
+}
+
+fn parent_dir_name(path: &str) -> String {
+    let trimmed = path.trim_matches(['/', '\\']);
+    trimmed
+        .rsplit_once(|value| value == '/' || value == '\\')
+        .map(|(parent, _)| file_name(parent))
+        .unwrap_or_default()
+}
+
+fn has_series_hint(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains("season")
+        || lower.contains("series")
+        || Regex::new(r"(?i)(^|[/\\\s._-])s\d{1,2}($|[/\\\s._-])")
+            .expect("valid series regex")
+            .is_match(path)
+}
+
+fn remove_noise(title: &str) -> String {
+    const NOISE: &[&str] = &[
+        "1080p", "2160p", "720p", "480p", "uhd", "hdr", "hdr10", "dv", "dolby", "bluray",
+        "blu-ray", "bdrip", "webrip", "web-dl", "webdl", "hdtv", "x264", "x265", "h264", "h265",
+        "hevc", "avc", "aac", "ddp", "dts", "truehd", "atmos", "proper", "repack",
+    ];
+    title
+        .split_whitespace()
+        .filter(|part| !NOISE.iter().any(|noise| part.eq_ignore_ascii_case(noise)))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim()
+        .to_string()
+}
+
+fn contains_cjk(value: &str) -> bool {
+    value
+        .chars()
+        .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch))
+}
+
+fn unique_strings<const N: usize>(values: [&str; N]) -> Vec<String> {
+    let mut result = Vec::new();
+    for value in values {
+        let value = value.trim();
+        if !value.is_empty()
+            && !result
+                .iter()
+                .any(|item: &String| item.eq_ignore_ascii_case(value))
+        {
+            result.push(value.to_string());
+        }
+    }
+    result
+}
+
+fn normalize_title(value: &str) -> String {
+    value
+        .chars()
+        .filter(|ch| ch.is_alphanumeric() || contains_cjk(&ch.to_string()))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn year_from_date(value: &str) -> Option<i64> {
+    value.get(0..4)?.parse::<i64>().ok()
+}
+
+fn json_string(value: &serde_json::Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn looks_like_bearer(value: &str) -> bool {
+    let value = value.trim();
+    value.starts_with("eyJ") || (value.len() > 80 && value.matches('.').count() >= 2)
 }
 
 fn video_for_playback(conn: &Connection, id: i64) -> Result<PlaybackVideo, String> {
@@ -2891,6 +3950,7 @@ pub fn run() {
             list_videos,
             scan_videos,
             start_scan_videos,
+            start_metadata_refresh,
             scan_job_status,
             cancel_scan_job,
             rclone_list,
