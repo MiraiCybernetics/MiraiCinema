@@ -7,7 +7,10 @@ use std::{
     ffi::{c_char, c_int, c_void, CStr, CString},
     fs,
     path::{Component, Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicIsize, Ordering},
+        Mutex, OnceLock,
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -288,6 +291,8 @@ static APP_WEBVIEW_WINDOW: OnceLock<Mutex<Option<tauri::WebviewWindow>>> = OnceL
 static PLAYBACK_SURFACE: OnceLock<Mutex<Option<PlaybackSurface>>> = OnceLock::new();
 #[cfg(windows)]
 static SURFACE_INPUT: OnceLock<Mutex<SurfaceInputState>> = OnceLock::new();
+#[cfg(windows)]
+static SURFACE_OLD_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 
 #[tauri::command]
 async fn desktop_status() -> Result<DesktopStatus, String> {
@@ -1725,6 +1730,7 @@ impl Drop for PlaybackSurface {
                     GWLP_WNDPROC,
                     self.old_wndproc,
                 );
+                SURFACE_OLD_WNDPROC.store(0, Ordering::SeqCst);
             }
             let _ = DestroyWindow(HWND(self.hwnd as *mut c_void));
         }
@@ -1766,6 +1772,7 @@ fn set_playback_surface(parent: isize, bounds: PlayerSurfaceBounds) -> Result<()
         *guard = None;
         let hwnd = create_playback_surface(parent)?;
         let old_wndproc = install_surface_wndproc(hwnd);
+        SURFACE_OLD_WNDPROC.store(old_wndproc, Ordering::SeqCst);
         *guard = Some(PlaybackSurface {
             hwnd,
             parent,
@@ -1913,11 +1920,7 @@ unsafe extern "system" fn surface_wndproc(
 
 #[cfg(windows)]
 fn call_old_surface_wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let old = PLAYBACK_SURFACE
-        .get()
-        .and_then(|lock| lock.lock().ok())
-        .and_then(|guard| guard.as_ref().map(|surface| surface.old_wndproc))
-        .unwrap_or(0);
+    let old = SURFACE_OLD_WNDPROC.load(Ordering::SeqCst);
     if old == 0 {
         unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
     } else {
