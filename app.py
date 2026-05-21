@@ -333,6 +333,13 @@ class Store:
                     "INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)",
                     (key, value),
                 )
+            conn.execute(
+                """
+                INSERT INTO settings(key, value) VALUES(?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                ("vfs_cache_dir", DEFAULT_SETTINGS["vfs_cache_dir"]),
+            )
 
     def _ensure_video_columns(self, conn: sqlite3.Connection) -> None:
         existing = {
@@ -376,7 +383,10 @@ class Store:
         for key in DEFAULT_SETTINGS:
             if key in values:
                 value = values[key]
-                clean[key] = "" if value is None else str(value).strip()
+                if key == "vfs_cache_dir":
+                    clean[key] = DEFAULT_SETTINGS["vfs_cache_dir"]
+                else:
+                    clean[key] = "" if value is None else str(value).strip()
         with self.lock, self._connect() as conn:
             for key, value in clean.items():
                 conn.execute(
