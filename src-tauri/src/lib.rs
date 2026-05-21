@@ -6,7 +6,7 @@ use std::{
     env,
     ffi::{c_char, c_int, c_void, CStr, CString},
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{Mutex, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -195,6 +195,7 @@ const SETTING_KEYS: &[&str] = &[
     "vfs_cache_max_size",
     "vfs_cache_max_age",
 ];
+const DEFAULT_VFS_CACHE_DIR: &str = "vfs-cache";
 
 type BridgeListJson = unsafe extern "C" fn(*const c_char, *const c_char, c_int) -> *mut c_char;
 type BridgeStartStreamServer = unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_char;
@@ -258,6 +259,7 @@ fn get_settings() -> Result<AppSettings, String> {
 fn save_settings(settings: AppSettings) -> Result<AppSettings, String> {
     let conn = open_database()?;
     save_settings_to_db(&conn, &settings).map_err(|error| error.to_string())?;
+    let settings = load_settings(&conn).map_err(|error| error.to_string())?;
     apply_external_proxy_settings(&settings);
     Ok(settings)
 }
@@ -748,37 +750,61 @@ fn insert_default_settings(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 fn migrate_runtime_settings(conn: &Connection) -> rusqlite::Result<()> {
-    reset_path_setting_outside_project(conn, "vfs_cache_dir", runtime_dir("vfs-cache"))
+    normalize_relative_runtime_setting(conn, "vfs_cache_dir", DEFAULT_VFS_CACHE_DIR)
 }
 
-fn reset_path_setting_outside_project(
+fn normalize_relative_runtime_setting(
     conn: &Connection,
     key: &str,
-    fallback: PathBuf,
+    fallback: &str,
 ) -> rusqlite::Result<()> {
     let value = setting_value(conn, key)?.unwrap_or_default();
-    if should_reset_runtime_path(&value) {
+    let normalized = relative_runtime_setting_value(&value, fallback);
+    if normalized != value.trim() {
         conn.execute(
             "UPDATE settings SET value = ? WHERE key = ?",
-            (display_path(&fallback), key),
+            (normalized.as_str(), key),
         )?;
     }
     Ok(())
 }
 
-fn should_reset_runtime_path(value: &str) -> bool {
+fn relative_runtime_setting_value(value: &str, fallback: &str) -> String {
     let value = value.trim();
     if value.is_empty() {
-        return true;
+        return fallback.to_string();
     }
     let path = PathBuf::from(value);
     if !path.is_absolute() {
-        return false;
+        if path.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        }) {
+            return fallback.to_string();
+        }
+        return display_path(&path);
     }
-    let project = project_dir();
+
+    let data_dir = runtime_data_dir();
     let full_path = fs::canonicalize(&path).unwrap_or(path);
+    let data_dir = fs::canonicalize(&data_dir).unwrap_or(data_dir);
+    if let Ok(relative) = full_path.strip_prefix(&data_dir) {
+        if !relative.as_os_str().is_empty() {
+            return display_path(relative);
+        }
+    }
+
+    let project = project_dir();
     let project = fs::canonicalize(&project).unwrap_or(project);
-    !full_path.starts_with(project)
+    if let Ok(relative) = full_path.strip_prefix(&project) {
+        if !relative.as_os_str().is_empty() {
+            return display_path(relative);
+        }
+    }
+
+    fallback.to_string()
 }
 
 fn load_settings(conn: &Connection) -> rusqlite::Result<AppSettings> {
@@ -811,7 +837,7 @@ fn default_setting_value(key: &str) -> String {
         "tmdb_language" => "zh-CN",
         "metadata_workers" => "16",
         "system_proxy_enabled" => "0",
-        "vfs_cache_dir" => return display_path(&runtime_data_dir().join("vfs-cache")),
+        "vfs_cache_dir" => DEFAULT_VFS_CACHE_DIR,
         "vfs_cache_max_size" => "10G",
         "vfs_cache_max_age" => "2h",
         _ => "",
@@ -845,15 +871,23 @@ fn save_settings_to_db(conn: &Connection, settings: &AppSettings) -> rusqlite::R
         ("vfs_cache_max_size", settings.vfs_cache_max_size.trim()),
         ("vfs_cache_max_age", settings.vfs_cache_max_age.trim()),
     ] {
+        let value = saved_setting_value(key, value);
         conn.execute(
             r#"
             INSERT INTO settings(key, value) VALUES(?, ?)
             ON CONFLICT(key) DO UPDATE SET value = excluded.value
             "#,
-            (key, value),
+            (key, value.as_str()),
         )?;
     }
     Ok(())
+}
+
+fn saved_setting_value(key: &str, value: &str) -> String {
+    match key {
+        "vfs_cache_dir" => relative_runtime_setting_value(value, DEFAULT_VFS_CACHE_DIR),
+        _ => value.trim().to_string(),
+    }
 }
 
 #[derive(Default)]
