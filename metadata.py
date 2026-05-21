@@ -760,7 +760,7 @@ def http_json(url: str, headers: dict[str, str] | None = None) -> dict[str, Any]
     request = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "CloudCinema/0.1 local metadata indexer",
+            "User-Agent": "MiraiCinema/0.1 local metadata indexer",
             **(headers or {}),
         },
     )

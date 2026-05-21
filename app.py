@@ -30,7 +30,7 @@ from metadata import enrich_video_metadata, load_metadata_config
 APP_ROOT = Path(__file__).resolve().parent
 STATIC_ROOT = APP_ROOT / "static"
 DATA_ROOT = APP_ROOT / "data"
-DB_PATH = DATA_ROOT / "cloudcinema.db"
+DB_PATH = DATA_ROOT / "miraicinema.db"
 JOB_STATE_PATH = DATA_ROOT / "job-state.json"
 
 VIDEO_EXTENSIONS = {
@@ -1501,7 +1501,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="CloudCinema local rclone streamer")
+    parser = argparse.ArgumentParser(description="MiraiCinema local rclone streamer")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8750)
     parser.add_argument("--rclone", default=None)
@@ -1527,7 +1527,7 @@ def main() -> int:
     Handler.state = AppState(store=store)
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     url = f"http://{args.host}:{args.port}/"
-    print(f"CloudCinema running at {url}")
+    print(f"MiraiCinema running at {url}")
     print(f"Database: {DB_PATH}")
     if args.open:
         threading.Timer(0.5, lambda: webbrowser.open(url)).start()

@@ -49,7 +49,7 @@ let state = {
 function applyTheme(theme) {
   const nextTheme = theme === "dark" ? "dark" : "light";
   document.documentElement.dataset.theme = nextTheme;
-  localStorage.setItem("cloudcinema-theme", nextTheme);
+  localStorage.setItem("miraicinema-theme", nextTheme);
   els.themeBtn.textContent = nextTheme === "dark" ? "日间" : "夜间";
 }
 
@@ -384,7 +384,7 @@ function renderMovieCard(video) {
   } else {
     const poster = document.createElement("div");
     poster.className = "poster poster-empty";
-    poster.textContent = "CloudCinema";
+    poster.textContent = "MiraiCinema";
     card.appendChild(poster);
   }
 
@@ -848,6 +848,6 @@ els.stopServeBtn.addEventListener("click", stopServe);
 els.cancelJobBtn.addEventListener("click", cancelJob);
 els.themeBtn.addEventListener("click", toggleTheme);
 
-applyTheme(localStorage.getItem("cloudcinema-theme") || "light");
+applyTheme(localStorage.getItem("miraicinema-theme") || "light");
 updateMetadataButtons();
 loadInitial().catch((error) => showMessage(error.message, true));

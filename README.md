@@ -1,13 +1,13 @@
-# CloudCinema
+# MiraiCinema
 
-CloudCinema 是一个本地 Python 小程序，用 rclone 作为 Google Drive 后端，为 PotPlayer、VLC、mpv、MPC-HC/MPC-BE 等播放器提供本地 HTTP 流式播放地址。
+MiraiCinema 是一个本地 Python 小程序，用 rclone 作为 Google Drive 后端，为 PotPlayer、VLC、mpv、MPC-HC/MPC-BE 等播放器提供本地 HTTP 流式播放地址。
 
 ## 设计假设
 
 - Python 不直接引用 rclone 的 Go 源码，而是调用本机 `rclone` 可执行文件。
 - rclone 负责 Google Drive API、授权、Range 读取、VFS 缓存和 HTTP 服务。
-- CloudCinema 负责配置、扫描、SQLite 索引、前端展示和播放器启动。
-- CloudCinema 会用 LLM 从文件名提取标题、年份、季集号，再用 TMDb 或 Wikidata 补充中文片名、演员、封面和简介。
+- MiraiCinema 负责配置、扫描、SQLite 索引、前端展示和播放器启动。
+- MiraiCinema 会用 LLM 从文件名提取标题、年份、季集号，再用 TMDb 或 Wikidata 补充中文片名、演员、封面和简介。
 - 播放不是全量预下载，但看完整个文件时网络传输量仍接近文件大小。
 
 ## 运行
@@ -70,7 +70,7 @@ LLM 解析结果会缓存在数据库的 `metadata_json` 中。“刷新元数�
 ## 工作流
 
 1. 保存设置。
-2. 点击“扫描视频”，程序会调用 `rclone lsjson`，并把视频文件和元数据写入 `data/cloudcinema.db`。
+2. 点击“扫描视频”，程序会调用 `rclone lsjson`，并把视频文件和元数据写入 `data/miraicinema.db`。
 3. 点击“播放”，程序会启动 `rclone serve http`，生成本地 URL，再调用播放器打开。
 
 扫描和元数据刷新会在后台任务中执行，页面会显示进度条和滚动日志。rclone 枚举远程文件时只能显示“正在扫描”，等 `lsjson` 返回文件列表后才会显示具体文件数量；元数据阶段会逐条显示当前处理的视频。
@@ -79,7 +79,7 @@ LLM 解析结果会缓存在数据库的 `metadata_json` 中。“刷新元数�
 
 ## 数据文件
 
-- SQLite：`data/cloudcinema.db`
+- SQLite：`data/miraicinema.db`
 - rclone serve 日志：`data/rclone-serve.log`
 - 扫描/元数据任务日志：`data/jobs.log`
 - 当前任务快照：`data/job-state.json`
