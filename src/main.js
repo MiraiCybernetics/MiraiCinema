@@ -32,6 +32,7 @@ const els = {
   tmdbLanguage: document.querySelector("#tmdbLanguage"),
   metadataWorkers: document.querySelector("#metadataWorkers"),
   systemProxyEnabled: document.querySelector("#systemProxyEnabled"),
+  manualProxyUrl: document.querySelector("#manualProxyUrl"),
   vfsCacheDir: document.querySelector("#vfsCacheDir"),
   vfsCacheMaxSize: document.querySelector("#vfsCacheMaxSize"),
   vfsCacheMaxAge: document.querySelector("#vfsCacheMaxAge"),
@@ -134,6 +135,7 @@ function settingsPayload() {
     tmdbLanguage: els.tmdbLanguage.value.trim(),
     metadataWorkers: els.metadataWorkers.value.trim(),
     systemProxyEnabled: els.systemProxyEnabled.checked ? "1" : "0",
+    manualProxyUrl: els.manualProxyUrl.value.trim(),
     vfsCacheDir: els.vfsCacheDir.value.trim(),
     vfsCacheMaxSize: els.vfsCacheMaxSize.value.trim(),
     vfsCacheMaxAge: els.vfsCacheMaxAge.value.trim(),
@@ -151,6 +153,7 @@ function fillSettings(settings) {
   els.tmdbLanguage.value = settings.tmdbLanguage || "";
   els.metadataWorkers.value = settings.metadataWorkers || "";
   els.systemProxyEnabled.checked = settings.systemProxyEnabled === "1";
+  els.manualProxyUrl.value = settings.manualProxyUrl || "";
   els.vfsCacheDir.value = settings.vfsCacheDir || "";
   els.vfsCacheMaxSize.value = settings.vfsCacheMaxSize || "";
   els.vfsCacheMaxAge.value = settings.vfsCacheMaxAge || "";

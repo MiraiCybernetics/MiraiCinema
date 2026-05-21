@@ -66,6 +66,7 @@ struct AppSettings {
     tmdb_language: String,
     metadata_workers: String,
     system_proxy_enabled: String,
+    manual_proxy_url: String,
     vfs_cache_dir: String,
     vfs_cache_max_size: String,
     vfs_cache_max_age: String,
@@ -191,6 +192,7 @@ const SETTING_KEYS: &[&str] = &[
     "tmdb_language",
     "metadata_workers",
     "system_proxy_enabled",
+    "manual_proxy_url",
     "vfs_cache_dir",
     "vfs_cache_max_size",
     "vfs_cache_max_age",
@@ -819,6 +821,7 @@ fn load_settings(conn: &Connection) -> rusqlite::Result<AppSettings> {
         tmdb_language: setting_with_default(conn, "tmdb_language")?,
         metadata_workers: setting_with_default(conn, "metadata_workers")?,
         system_proxy_enabled: setting_with_default(conn, "system_proxy_enabled")?,
+        manual_proxy_url: setting_with_default(conn, "manual_proxy_url")?,
         vfs_cache_dir: setting_with_default(conn, "vfs_cache_dir")?,
         vfs_cache_max_size: setting_with_default(conn, "vfs_cache_max_size")?,
         vfs_cache_max_age: setting_with_default(conn, "vfs_cache_max_age")?,
@@ -837,6 +840,7 @@ fn default_setting_value(key: &str) -> String {
         "tmdb_language" => "zh-CN",
         "metadata_workers" => "16",
         "system_proxy_enabled" => "0",
+        "manual_proxy_url" => "",
         "vfs_cache_dir" => DEFAULT_VFS_CACHE_DIR,
         "vfs_cache_max_size" => "10G",
         "vfs_cache_max_age" => "2h",
@@ -867,6 +871,7 @@ fn save_settings_to_db(conn: &Connection, settings: &AppSettings) -> rusqlite::R
         ("tmdb_language", settings.tmdb_language.trim()),
         ("metadata_workers", settings.metadata_workers.trim()),
         ("system_proxy_enabled", settings.system_proxy_enabled.trim()),
+        ("manual_proxy_url", settings.manual_proxy_url.trim()),
         ("vfs_cache_dir", settings.vfs_cache_dir.trim()),
         ("vfs_cache_max_size", settings.vfs_cache_max_size.trim()),
         ("vfs_cache_max_age", settings.vfs_cache_max_age.trim()),
@@ -906,6 +911,11 @@ fn apply_saved_external_proxy_settings() {
 }
 
 fn apply_external_proxy_settings(settings: &AppSettings) {
+    if let Some(proxy) = proxy_env_from_server(&settings.manual_proxy_url) {
+        set_proxy_env(proxy);
+        return;
+    }
+
     if !setting_enabled(&settings.system_proxy_enabled) {
         clear_proxy_env();
         return;
