@@ -17,6 +17,14 @@ const els = {
   libraryMeta: document.querySelector("#libraryMeta"),
   searchInput: document.querySelector("#searchInput"),
   videoList: document.querySelector("#videoList"),
+  playerStatus: document.querySelector("#playerStatus"),
+  playerTitle: document.querySelector("#playerTitle"),
+  pauseBtn: document.querySelector("#pauseBtn"),
+  resumeBtn: document.querySelector("#resumeBtn"),
+  backBtn: document.querySelector("#backBtn"),
+  forwardBtn: document.querySelector("#forwardBtn"),
+  stopBtn: document.querySelector("#stopBtn"),
+  volumeSlider: document.querySelector("#volumeSlider"),
 };
 
 function setCard(card, probe) {
@@ -144,6 +152,26 @@ function formatBytes(value) {
   return `${size.toFixed(unit ? 1 : 0)} ${units[unit]}`;
 }
 
+function setPlayerEnabled(enabled) {
+  for (const control of [
+    els.pauseBtn,
+    els.resumeBtn,
+    els.backBtn,
+    els.forwardBtn,
+    els.stopBtn,
+    els.volumeSlider,
+  ]) {
+    control.disabled = !enabled;
+  }
+}
+
+function setPlayerInfo(status, title) {
+  els.playerStatus.textContent = status;
+  if (title) {
+    els.playerTitle.textContent = title;
+  }
+}
+
 function renderVideos(payload) {
   els.libraryMeta.textContent = `${payload.total} 个视频 · ${payload.database}`;
   els.videoList.innerHTML = "";
@@ -219,10 +247,63 @@ async function playVideo(id, button) {
   try {
     const result = await tauriInvoke("play_video", { id });
     els.scanState.textContent = `正在播放：${result.title}`;
+    setPlayerEnabled(true);
+    setPlayerInfo("正在播放", result.title);
   } catch (error) {
     els.scanState.textContent = error.message || String(error);
+    setPlayerInfo("播放失败", "");
   } finally {
     button.disabled = false;
+  }
+}
+
+async function pausePlayer(paused) {
+  if (!tauriInvoke) {
+    return;
+  }
+  try {
+    await tauriInvoke("player_pause", { paused });
+    setPlayerInfo(paused ? "已暂停" : "正在播放", "");
+  } catch (error) {
+    els.scanState.textContent = error.message || String(error);
+  }
+}
+
+async function seekPlayer(seconds) {
+  if (!tauriInvoke) {
+    return;
+  }
+  try {
+    await tauriInvoke("player_seek", { seconds });
+    setPlayerInfo(seconds > 0 ? "快进 30 秒" : "后退 30 秒", "");
+  } catch (error) {
+    els.scanState.textContent = error.message || String(error);
+  }
+}
+
+async function setPlayerVolume() {
+  if (!tauriInvoke) {
+    return;
+  }
+  try {
+    await tauriInvoke("player_set_volume", {
+      volume: Number(els.volumeSlider.value),
+    });
+  } catch (error) {
+    els.scanState.textContent = error.message || String(error);
+  }
+}
+
+async function stopPlayer() {
+  if (!tauriInvoke) {
+    return;
+  }
+  try {
+    await tauriInvoke("player_stop");
+    setPlayerEnabled(false);
+    setPlayerInfo("未播放", "选择一个视频开始播放");
+  } catch (error) {
+    els.scanState.textContent = error.message || String(error);
   }
 }
 
@@ -250,6 +331,12 @@ els.searchInput.addEventListener("input", () => {
 els.refreshBtn.addEventListener("click", refreshStatus);
 els.saveSettingsBtn.addEventListener("click", saveSettings);
 els.scanBtn.addEventListener("click", scanVideos);
+els.pauseBtn.addEventListener("click", () => pausePlayer(true));
+els.resumeBtn.addEventListener("click", () => pausePlayer(false));
+els.backBtn.addEventListener("click", () => seekPlayer(-30));
+els.forwardBtn.addEventListener("click", () => seekPlayer(30));
+els.stopBtn.addEventListener("click", stopPlayer);
+els.volumeSlider.addEventListener("change", setPlayerVolume);
 refreshStatus();
 loadSettings().catch((error) => {
   els.scanState.textContent = error.message || String(error);

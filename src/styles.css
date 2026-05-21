@@ -208,22 +208,55 @@ button:disabled {
 }
 
 .player-surface {
-  min-height: 300px;
-  display: grid;
-  place-items: center;
+  min-height: 170px;
   margin-bottom: 14px;
 }
 
-.empty-player {
+.player-panel {
   display: grid;
-  gap: 8px;
-  text-align: center;
+  align-content: center;
+  gap: 18px;
+  width: 100%;
+  min-height: 170px;
+  padding: 22px;
   color: #aaa296;
 }
 
-.empty-player strong {
+.player-panel strong {
+  display: block;
+  margin-top: 6px;
   color: #f3f0ea;
-  font-size: 18px;
+  font-size: 20px;
+  overflow-wrap: anywhere;
+}
+
+.player-status {
+  margin: 0;
+  color: #c9b57a;
+  font-size: 13px;
+}
+
+.player-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.player-controls button {
+  min-width: 68px;
+}
+
+.volume-control {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #ada69a;
+  font-size: 13px;
+}
+
+.volume-control input {
+  width: 160px;
 }
 
 .library-panel {

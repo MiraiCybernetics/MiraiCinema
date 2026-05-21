@@ -63,6 +63,11 @@ struct PlayResult {
     url: String,
 }
 
+#[derive(Serialize)]
+struct PlayerCommandResult {
+    status: String,
+}
+
 #[derive(Deserialize)]
 struct StreamServerResponse {
     base_url: String,
@@ -359,6 +364,58 @@ fn play_video(id: i64) -> Result<PlayResult, String> {
         id: video.id,
         title: video.title,
         url,
+    })
+}
+
+#[tauri::command]
+fn player_pause(paused: bool) -> Result<PlayerCommandResult, String> {
+    with_current_mpv_player(|player| {
+        player.run_command(&["set", "pause", if paused { "yes" } else { "no" }])
+    })?;
+    Ok(PlayerCommandResult {
+        status: if paused { "paused" } else { "playing" }.to_string(),
+    })
+}
+
+#[tauri::command]
+fn player_seek(seconds: f64) -> Result<PlayerCommandResult, String> {
+    if !seconds.is_finite() {
+        return Err("seek seconds must be finite".to_string());
+    }
+    let seconds = format!("{seconds:.3}");
+    with_current_mpv_player(|player| {
+        player.run_command(&["seek", seconds.as_str(), "relative+exact"])
+    })?;
+    Ok(PlayerCommandResult {
+        status: "seeked".to_string(),
+    })
+}
+
+#[tauri::command]
+fn player_set_volume(volume: f64) -> Result<PlayerCommandResult, String> {
+    if !volume.is_finite() {
+        return Err("volume must be finite".to_string());
+    }
+    let volume = volume.clamp(0.0, 150.0);
+    let volume = format!("{volume:.0}");
+    with_current_mpv_player(|player| player.run_command(&["set", "volume", volume.as_str()]))?;
+    Ok(PlayerCommandResult {
+        status: "volume_changed".to_string(),
+    })
+}
+
+#[tauri::command]
+fn player_stop() -> Result<PlayerCommandResult, String> {
+    let mut guard = MPV_PLAYER
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .map_err(|_| "mpv player lock was poisoned".to_string())?;
+    if guard.is_none() {
+        return Err("no active playback".to_string());
+    }
+    *guard = None;
+    Ok(PlayerCommandResult {
+        status: "stopped".to_string(),
     })
 }
 
@@ -723,6 +780,20 @@ fn play_url_with_mpv(url: &str) -> Result<(), String> {
         .load_url(url)
 }
 
+fn with_current_mpv_player<F>(action: F) -> Result<(), String>
+where
+    F: FnOnce(&mut MpvPlayer) -> Result<(), String>,
+{
+    let mut guard = MPV_PLAYER
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .map_err(|_| "mpv player lock was poisoned".to_string())?;
+    let player = guard
+        .as_mut()
+        .ok_or_else(|| "no active playback".to_string())?;
+    action(player)
+}
+
 struct MpvPlayer {
     path: PathBuf,
     _library: Library,
@@ -794,19 +865,23 @@ impl MpvPlayer {
     }
 
     fn load_url(&mut self, url: &str) -> Result<(), String> {
-        let loadfile = CString::new("loadfile").map_err(|error| error.to_string())?;
-        let url = CString::new(url).map_err(|error| error.to_string())?;
-        let mode = CString::new("replace").map_err(|error| error.to_string())?;
-        let args = [
-            loadfile.as_ptr(),
-            url.as_ptr(),
-            mode.as_ptr(),
-            std::ptr::null(),
-        ];
-        let code = unsafe { (self.command)(self.handle, args.as_ptr()) };
+        self.run_command(&["loadfile", url, "replace"])
+    }
+
+    fn run_command(&mut self, args: &[&str]) -> Result<(), String> {
+        let strings = args
+            .iter()
+            .map(|value| CString::new(*value).map_err(|error| error.to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut pointers = strings
+            .iter()
+            .map(|value| value.as_ptr())
+            .collect::<Vec<_>>();
+        pointers.push(std::ptr::null());
+        let code = unsafe { (self.command)(self.handle, pointers.as_ptr()) };
         if code < 0 {
             Err(format!(
-                "mpv loadfile failed: {} ({code})",
+                "mpv command failed: {} ({code})",
                 self.error_text(code)
             ))
         } else {
@@ -1196,7 +1271,11 @@ pub fn run() {
             list_videos,
             scan_videos,
             rclone_list,
-            play_video
+            play_video,
+            player_pause,
+            player_seek,
+            player_set_volume,
+            player_stop
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

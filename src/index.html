@@ -89,9 +89,22 @@
       </section>
 
       <section class="player-surface" aria-label="播放器">
-        <div class="empty-player">
-          <strong>播放引擎未挂载</strong>
-          <span>下一步会把 libmpv 渲染面板接入这个区域。</span>
+        <div class="player-panel">
+          <div>
+            <p id="playerStatus" class="player-status">未播放</p>
+            <strong id="playerTitle">选择一个视频开始播放</strong>
+          </div>
+          <div class="player-controls">
+            <button id="pauseBtn" type="button" disabled>暂停</button>
+            <button id="resumeBtn" type="button" disabled>继续</button>
+            <button id="backBtn" type="button" disabled>-30s</button>
+            <button id="forwardBtn" type="button" disabled>+30s</button>
+            <button id="stopBtn" type="button" disabled>停止</button>
+            <label class="volume-control">
+              音量
+              <input id="volumeSlider" type="range" min="0" max="150" value="100" disabled />
+            </label>
+          </div>
         </div>
       </section>
 
