@@ -4,14 +4,14 @@ use reqwest::blocking::Client;
 use rusqlite::{params_from_iter, Connection};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     env,
     ffi::{c_char, c_int, c_void, CStr, CString},
     fs,
     path::{Component, Path, PathBuf},
     sync::{
-        atomic::{AtomicIsize, Ordering},
-        Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicIsize, Ordering},
+        mpsc, Arc, Mutex, OnceLock,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -316,11 +316,17 @@ struct MetadataConfig {
     llm_rpm: u64,
     tmdb_api_key: String,
     tmdb_language: String,
+    metadata_workers: usize,
 }
 
 struct RpmLimiter {
     interval: Duration,
     next_at: Mutex<Instant>,
+}
+
+struct MetadataWorkerResult {
+    video: MetadataVideo,
+    result: Result<MetadataUpdate, String>,
 }
 
 const VIDEO_EXTENSIONS: &[&str] = &[
@@ -934,14 +940,27 @@ fn metadata_job_blocking(
     let videos = videos_for_metadata(&conn, &settings.remote_path, full)?;
     let total = videos.len();
     let config = metadata_config_from_settings(&settings);
-    let client = Client::builder()
-        .timeout(Duration::from_secs(25))
-        .user_agent("MiraiCinema/0.1 local metadata indexer")
-        .build()
-        .map_err(|error| error.to_string())?;
-    let limiter = RpmLimiter::new(config.llm_rpm);
+    let worker_count = if total == 0 {
+        0
+    } else {
+        config.metadata_workers.min(total)
+    };
+    let client = Arc::new(
+        Client::builder()
+            .timeout(Duration::from_secs(25))
+            .user_agent("MiraiCinema/0.1 local metadata indexer")
+            .build()
+            .map_err(|error| error.to_string())?,
+    );
+    let config = Arc::new(config);
+    let limiter = Arc::new(RpmLimiter::new(config.llm_rpm));
+    let queue = Arc::new(Mutex::new(VecDeque::from(videos)));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (sender, receiver) = mpsc::channel::<MetadataWorkerResult>();
+    let mut handles = Vec::new();
     let mut done = 0;
     let mut failed = 0;
+    let mut processed = 0;
 
     update_scan_job(job_id, |job| {
         job.phase = "metadata".to_string();
@@ -949,27 +968,72 @@ fn metadata_job_blocking(
         job.done = 0;
         job.percent = 0;
         job.message = if full {
-            format!("准备刷新全部 {total} 个视频的元数据")
+            format!("准备并发刷新全部 {total} 个视频的元数据，workers={worker_count}")
         } else {
-            format!("准备刷新缺失/错误的 {total} 个视频元数据")
+            format!("准备并发刷新缺失/错误的 {total} 个视频元数据，workers={worker_count}")
         };
         append_scan_log(job, &job.message.clone());
     })?;
 
-    for (index, video) in videos.iter().enumerate() {
-        ensure_scan_not_canceled(job_id)?;
-        update_scan_job(job_id, |job| {
-            job.phase = "metadata".to_string();
-            job.done = index;
-            job.total = total;
-            job.percent = percent(index, total);
-            job.message = format!("正在刷新元数据 {}/{}：{}", index + 1, total, video.name);
-        })?;
+    for _ in 0..worker_count {
+        let worker_job_id = job_id.to_string();
+        let worker_queue = Arc::clone(&queue);
+        let worker_config = Arc::clone(&config);
+        let worker_client = Arc::clone(&client);
+        let worker_limiter = Arc::clone(&limiter);
+        let worker_stop = Arc::clone(&stop);
+        let worker_sender = sender.clone();
+        handles.push(thread::spawn(move || loop {
+            if worker_stop.load(Ordering::Relaxed) || is_scan_canceled(&worker_job_id) {
+                break;
+            }
+            let Some(video) = worker_queue
+                .lock()
+                .expect("metadata queue lock poisoned")
+                .pop_front()
+            else {
+                break;
+            };
+            if worker_stop.load(Ordering::Relaxed) || is_scan_canceled(&worker_job_id) {
+                break;
+            }
+            let result = enrich_video_metadata(
+                &video,
+                worker_config.as_ref(),
+                worker_client.as_ref(),
+                worker_limiter.as_ref(),
+            );
+            if worker_sender
+                .send(MetadataWorkerResult { video, result })
+                .is_err()
+            {
+                break;
+            }
+        }));
+    }
+    drop(sender);
 
-        match enrich_video_metadata(video, &config, &client, &limiter) {
+    let mut write_error = None;
+    while processed < total {
+        if is_scan_canceled(job_id) {
+            stop.store(true, Ordering::Relaxed);
+            break;
+        }
+        let outcome = match receiver.recv_timeout(Duration::from_millis(200)) {
+            Ok(outcome) => outcome,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        processed += 1;
+        let video_name = outcome.video.name.clone();
+        match outcome.result {
             Ok(update) => {
                 let status = update.metadata_status.clone();
-                update_video_metadata(&conn, video.id, &update)?;
+                if let Err(error) = update_video_metadata(&conn, outcome.video.id, &update) {
+                    write_error = Some(error);
+                    stop.store(true, Ordering::Relaxed);
+                    break;
+                }
                 if status == "error" {
                     failed += 1;
                 } else {
@@ -978,12 +1042,55 @@ fn metadata_job_blocking(
             }
             Err(error) => {
                 failed += 1;
-                update_video_metadata_error(&conn, video.id, &error)?;
-                update_scan_job(job_id, |job| {
-                    append_scan_log(job, &format!("失败：{}：{error}", video.name));
-                })?;
+                if let Err(db_error) = update_video_metadata_error(&conn, outcome.video.id, &error)
+                {
+                    write_error = Some(db_error);
+                    stop.store(true, Ordering::Relaxed);
+                    break;
+                }
+                if let Err(job_error) = update_scan_job(job_id, |job| {
+                    append_scan_log(job, &format!("失败：{}：{error}", video_name));
+                }) {
+                    write_error = Some(job_error);
+                    stop.store(true, Ordering::Relaxed);
+                    break;
+                }
             }
         }
+        if let Err(error) = update_scan_job(job_id, |job| {
+            job.phase = "metadata".to_string();
+            job.done = processed;
+            job.total = total;
+            job.percent = percent(processed, total);
+            job.message = format!("正在刷新元数据 {processed}/{total}：{video_name}");
+        }) {
+            write_error = Some(error);
+            stop.store(true, Ordering::Relaxed);
+            break;
+        }
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    drop(receiver);
+    let mut thread_error = None;
+    for handle in handles {
+        if handle.join().is_err() {
+            thread_error = Some("metadata worker panicked".to_string());
+        }
+    }
+    if let Some(error) = write_error {
+        return Err(error);
+    }
+    if let Some(error) = thread_error {
+        return Err(error);
+    }
+    if is_scan_canceled(job_id) {
+        return Err("scan canceled".to_string());
+    }
+    if processed < total {
+        return Err(format!(
+            "metadata workers stopped before completion: {processed}/{total}"
+        ));
     }
 
     update_scan_job(job_id, |job| {
@@ -1918,6 +2025,12 @@ fn metadata_config_from_settings(settings: &AppSettings) -> MetadataConfig {
         } else {
             settings.tmdb_language.trim().to_string()
         },
+        metadata_workers: settings
+            .metadata_workers
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(16)
+            .clamp(1, 64),
     }
 }
 
