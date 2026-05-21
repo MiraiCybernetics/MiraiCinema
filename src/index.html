@@ -158,7 +158,20 @@
               </label>
             </div>
             <button id="metadataBtn" type="button">刷新元数据</button>
+            <span id="metadataState" class="metadata-state">等待刷新</span>
           </div>
+          <section id="metadataJobPanel" class="job-panel hidden" aria-label="元数据进度">
+            <div class="job-head">
+              <div>
+                <h3 id="metadataJobTitle">元数据进度</h3>
+                <p id="metadataJobPhase">等待任务</p>
+              </div>
+              <strong id="metadataJobPercent">0%</strong>
+            </div>
+            <progress id="metadataJobProgress" max="100" value="0"></progress>
+            <pre id="metadataJobLog" class="job-log"></pre>
+            <button id="cancelMetadataBtn" type="button" class="secondary">终止任务</button>
+          </section>
         </section>
 
         <section class="settings-panel" aria-label="网络设置">

@@ -52,6 +52,14 @@ const els = {
   metadataBtn: document.querySelector("#metadataBtn"),
   metadataFull: document.querySelector("#metadataFull"),
   metadataMissingOnly: document.querySelector("#metadataMissingOnly"),
+  metadataState: document.querySelector("#metadataState"),
+  metadataJobPanel: document.querySelector("#metadataJobPanel"),
+  metadataJobTitle: document.querySelector("#metadataJobTitle"),
+  metadataJobPhase: document.querySelector("#metadataJobPhase"),
+  metadataJobPercent: document.querySelector("#metadataJobPercent"),
+  metadataJobProgress: document.querySelector("#metadataJobProgress"),
+  metadataJobLog: document.querySelector("#metadataJobLog"),
+  cancelMetadataBtn: document.querySelector("#cancelMetadataBtn"),
   settingsState: document.querySelector("#settingsState"),
   libraryMeta: document.querySelector("#libraryMeta"),
   searchInput: document.querySelector("#searchInput"),
@@ -237,7 +245,7 @@ async function scanVideos() {
 
 async function refreshMetadata() {
   setScanBusy(true);
-  els.scanState.textContent = "元数据任务已提交";
+  els.metadataState.textContent = "元数据任务已提交";
   try {
     const snapshot = await tauriInvoke("start_metadata_refresh", {
       settings: settingsPayload(),
@@ -249,7 +257,7 @@ async function refreshMetadata() {
     renderScanJob(snapshot);
     await pollScanJobUntilDone();
   } catch (error) {
-    els.scanState.textContent = error.message || String(error);
+    els.metadataState.textContent = error.message || String(error);
     setScanBusy(false);
   }
 }
@@ -262,41 +270,81 @@ function setScanBusy(busy) {
   els.saveSettingsBtn.disabled = busy;
   els.reloadProxyBtn.disabled = busy;
   els.cancelScanBtn.disabled = !busy;
+  els.cancelMetadataBtn.disabled = !busy;
+}
+
+function jobPanelForKind(kind) {
+  if (kind === "metadata") {
+    return {
+      panel: els.metadataJobPanel,
+      title: els.metadataJobTitle,
+      phase: els.metadataJobPhase,
+      percentLabel: els.metadataJobPercent,
+      progress: els.metadataJobProgress,
+      log: els.metadataJobLog,
+      state: els.metadataState,
+      fallbackTitle: "元数据进度",
+      runningText: "正在刷新元数据",
+      errorText: "元数据任务失败",
+      canceledText: "元数据任务已终止",
+    };
+  }
+  return {
+    panel: els.scanJobPanel,
+    title: els.scanJobTitle,
+    phase: els.scanJobPhase,
+    percentLabel: els.scanJobPercent,
+    progress: els.scanJobProgress,
+    log: els.scanJobLog,
+    state: els.scanState,
+    fallbackTitle: "扫描进度",
+    runningText: "正在扫描",
+    errorText: "扫描任务失败",
+    canceledText: "扫描任务已终止",
+  };
+}
+
+function renderJobPanel(parts, job) {
+  parts.panel.classList.remove("hidden");
+  parts.title.textContent = job.title || parts.fallbackTitle;
+  parts.phase.textContent = job.message || job.phase || "";
+  const percent = Number(job.percent || 0);
+  parts.progress.value = percent;
+  parts.percentLabel.textContent = job.total
+    ? `${percent}% (${job.done || 0}/${job.total})`
+    : job.status === "running" || job.status === "canceling"
+      ? "运行中"
+      : `${percent}%`;
+  parts.log.textContent = (job.logs || []).join("\n");
+  parts.log.scrollTop = parts.log.scrollHeight;
 }
 
 function renderScanJob(snapshot) {
   const job = snapshot?.job;
   if (!job) {
     els.scanJobPanel.classList.add("hidden");
+    els.metadataJobPanel.classList.add("hidden");
     setScanBusy(false);
     return;
   }
 
-  els.scanJobPanel.classList.remove("hidden");
-  els.scanJobTitle.textContent = job.title || "扫描进度";
-  els.scanJobPhase.textContent = job.message || job.phase || "";
-  const percent = Number(job.percent || 0);
-  els.scanJobProgress.value = percent;
-  els.scanJobPercent.textContent = job.total
-    ? `${percent}% (${job.done || 0}/${job.total})`
-    : job.status === "running" || job.status === "canceling"
-      ? "运行中"
-      : `${percent}%`;
-  els.scanJobLog.textContent = (job.logs || []).join("\n");
-  els.scanJobLog.scrollTop = els.scanJobLog.scrollHeight;
+  const parts = jobPanelForKind(job.kind);
+  const inactive = jobPanelForKind(job.kind === "metadata" ? "scan" : "metadata");
+  inactive.panel.classList.add("hidden");
+  renderJobPanel(parts, job);
   setScanBusy(job.status === "running" || job.status === "canceling");
 
   if (job.status === "done") {
-    els.scanState.textContent =
+    parts.state.textContent =
       job.kind === "metadata"
         ? metadataSummaryMessage(job.summary || {})
         : scanSummaryMessage(job.summary || {});
   } else if (job.status === "error") {
-    els.scanState.textContent = job.message || "扫描任务失败";
+    parts.state.textContent = job.message || parts.errorText;
   } else if (job.status === "canceled") {
-    els.scanState.textContent = job.message || "扫描任务已终止";
+    parts.state.textContent = job.message || parts.canceledText;
   } else {
-    els.scanState.textContent = job.message || "正在扫描";
+    parts.state.textContent = job.message || parts.runningText;
   }
 }
 
@@ -335,10 +383,11 @@ async function cancelScanJob() {
     const snapshot = await tauriInvoke("cancel_scan_job");
     renderScanJob(snapshot);
     pollScanJobUntilDone().catch((error) => {
-      els.scanState.textContent = error.message || String(error);
+      jobPanelForKind(snapshot?.job?.kind).state.textContent = error.message || String(error);
     });
   } catch (error) {
-    els.scanState.textContent = error.message || String(error);
+    const kind = els.metadataJobPanel.classList.contains("hidden") ? "scan" : "metadata";
+    jobPanelForKind(kind).state.textContent = error.message || String(error);
   }
 }
 
@@ -1371,6 +1420,7 @@ els.reloadProxyBtn.addEventListener("click", reloadProxy);
 els.scanBtn.addEventListener("click", scanVideos);
 els.metadataBtn.addEventListener("click", refreshMetadata);
 els.cancelScanBtn.addEventListener("click", cancelScanJob);
+els.cancelMetadataBtn.addEventListener("click", cancelScanJob);
 els.metadataFull.addEventListener("change", () => {
   if (els.metadataFull.checked) {
     els.metadataMissingOnly.checked = false;

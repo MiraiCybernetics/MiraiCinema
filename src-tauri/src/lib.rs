@@ -693,11 +693,24 @@ fn cancel_scan_job() -> Result<ScanJobSnapshot, String> {
         let mut guard = scan_job_lock()?;
         if let Some(job) = guard.as_mut() {
             if matches!(job.status.as_str(), "running" | "canceling") {
+                let is_metadata = job.kind == "metadata";
                 job.status = "canceled".to_string();
                 job.phase = "canceled".to_string();
-                job.message = "扫描任务已终止".to_string();
+                job.message = if is_metadata {
+                    "元数据任务已终止"
+                } else {
+                    "扫描任务已终止"
+                }
+                .to_string();
                 job.finished_at = scan_marker();
-                append_scan_log(job, "用户请求终止扫描");
+                append_scan_log(
+                    job,
+                    if is_metadata {
+                        "用户请求终止元数据任务"
+                    } else {
+                        "用户请求终止扫描"
+                    },
+                );
                 job.bridge_task_id.clone()
             } else {
                 None
