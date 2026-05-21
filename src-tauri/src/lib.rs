@@ -2800,7 +2800,7 @@ fn select_tmdb_candidate_with_tool_calls(
     let mut input = vec![
         serde_json::json!({
             "role": "system",
-            "content": "你是影视元数据匹配器。你必须通过 tmdb_search 工具搜索 TMDB，再只从工具返回的候选中选择最终条目。最终只返回 JSON 对象，不要解释。字段：selected_media_type(movie/tv/null), selected_id(number/null), confidence(0-1), reason。无法确认时 selected_id 为 null。优先匹配文件名、路径、剧集/电影类型、年份；不要被清晰度、字幕组、编码、发布组误导。"
+            "content": "你是影视元数据匹配器。你必须通过 tmdb_search 工具搜索 TMDB，再只从工具返回的候选中选择最终条目。最终只返回 JSON 对象，不要解释。字段：selected_media_type(movie/tv/null), selected_id(number/null), confidence(0-1), reason。无法确认时 selected_id 为 null；如果候选和文件名、路径、剧集/电影类型、年份明显不匹配，不要强制选择，必须返回 selected_id 为 null。优先匹配文件名、路径、剧集/电影类型、年份；不要被清晰度、字幕组、编码、发布组误导。"
         }),
         serde_json::json!({
             "role": "user",
