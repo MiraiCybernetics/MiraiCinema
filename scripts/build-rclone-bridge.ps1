@@ -50,7 +50,14 @@ $env:TMP = $tempDir
 Push-Location $bridgeDir
 try {
     go mod tidy
-    go build -buildmode=c-shared -o $dllPath .
+    if ($LASTEXITCODE -ne 0) {
+        throw "go mod tidy failed with exit code $LASTEXITCODE"
+    }
+    # Needed for the bridge to reset net/http's cached ProxyFromEnvironment state.
+    go build -buildmode=c-shared -ldflags="-checklinkname=0" -o $dllPath .
+    if ($LASTEXITCODE -ne 0) {
+        throw "go build failed with exit code $LASTEXITCODE"
+    }
 } finally {
     Pop-Location
 }

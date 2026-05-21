@@ -201,6 +201,7 @@ const DEFAULT_VFS_CACHE_DIR: &str = "vfs-cache";
 
 type BridgeListJson = unsafe extern "C" fn(*const c_char, *const c_char, c_int) -> *mut c_char;
 type BridgeStartStreamServer = unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_char;
+type BridgeResetJson = unsafe extern "C" fn() -> *mut c_char;
 type BridgeFreeString = unsafe extern "C" fn(*mut c_char);
 
 type MpvCreate = unsafe extern "C" fn() -> *mut c_void;
@@ -263,6 +264,22 @@ fn save_settings(settings: AppSettings) -> Result<AppSettings, String> {
     save_settings_to_db(&conn, &settings).map_err(|error| error.to_string())?;
     let settings = load_settings(&conn).map_err(|error| error.to_string())?;
     apply_external_proxy_settings(&settings);
+    Ok(settings)
+}
+
+#[tauri::command]
+async fn reload_proxy(settings: AppSettings) -> Result<AppSettings, String> {
+    tauri::async_runtime::spawn_blocking(move || reload_proxy_blocking(settings))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn reload_proxy_blocking(settings: AppSettings) -> Result<AppSettings, String> {
+    let conn = open_database()?;
+    save_settings_to_db(&conn, &settings).map_err(|error| error.to_string())?;
+    let settings = load_settings(&conn).map_err(|error| error.to_string())?;
+    apply_external_proxy_settings(&settings);
+    reset_rclone_bridge_runtime()?;
     Ok(settings)
 }
 
@@ -1762,11 +1779,28 @@ fn call_rclone_start_stream_server(
     })
 }
 
+fn call_rclone_reset(bridge_path: &Path) -> Result<String, String> {
+    with_rclone_bridge(bridge_path, |bridge| unsafe { bridge.call_reset() })
+}
+
+fn reset_rclone_bridge_runtime() -> Result<(), String> {
+    let bridge_path = find_rclone_bridge(&project_dir()).ok_or_else(|| {
+        "rclone_bridge.dll was not found. Run scripts/build-rclone-bridge.ps1.".to_string()
+    })?;
+    let raw = call_rclone_reset(&bridge_path)?;
+    let value: serde_json::Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+    if let Some(error) = value.get("error").and_then(serde_json::Value::as_str) {
+        return Err(error.to_string());
+    }
+    Ok(())
+}
+
 struct RcloneBridgeRuntime {
     path: PathBuf,
     _library: Library,
     list_json: BridgeListJson,
     start_stream_server: BridgeStartStreamServer,
+    reset_json: BridgeResetJson,
     free_string: BridgeFreeString,
 }
 
@@ -1781,6 +1815,9 @@ impl RcloneBridgeRuntime {
         let start_stream_server = *library
             .get::<BridgeStartStreamServer>(b"MiraiRcloneStartStreamServerJson\0")
             .map_err(|error| error.to_string())?;
+        let reset_json = *library
+            .get::<BridgeResetJson>(b"MiraiRcloneResetJson\0")
+            .map_err(|error| error.to_string())?;
         let free_string = *library
             .get::<BridgeFreeString>(b"MiraiRcloneBridgeFreeString\0")
             .map_err(|error| error.to_string())?;
@@ -1789,6 +1826,7 @@ impl RcloneBridgeRuntime {
             _library: library,
             list_json,
             start_stream_server,
+            reset_json,
             free_string,
         })
     }
@@ -1808,6 +1846,10 @@ impl RcloneBridgeRuntime {
         remote_path: *const c_char,
     ) -> Result<String, String> {
         self.call_string((self.start_stream_server)(config_path, remote_path))
+    }
+
+    unsafe fn call_reset(&self) -> Result<String, String> {
+        self.call_string((self.reset_json)())
     }
 
     unsafe fn call_string(&self, value: *mut c_char) -> Result<String, String> {
@@ -2049,6 +2091,7 @@ pub fn run() {
             desktop_status,
             get_settings,
             save_settings,
+            reload_proxy,
             list_videos,
             scan_videos,
             rclone_list,
