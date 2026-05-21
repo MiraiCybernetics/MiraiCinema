@@ -9,6 +9,11 @@ const els = {
   libmpvCard: document.querySelector("#libmpvCard"),
   rcloneCard: document.querySelector("#rcloneCard"),
   goCard: document.querySelector("#goCard"),
+  configPath: document.querySelector("#configPath"),
+  remotePath: document.querySelector("#remotePath"),
+  saveSettingsBtn: document.querySelector("#saveSettingsBtn"),
+  scanBtn: document.querySelector("#scanBtn"),
+  scanState: document.querySelector("#scanState"),
   libraryMeta: document.querySelector("#libraryMeta"),
   searchInput: document.querySelector("#searchInput"),
   videoList: document.querySelector("#videoList"),
@@ -57,6 +62,61 @@ async function refreshStatus() {
     });
   } finally {
     els.refreshBtn.disabled = false;
+  }
+}
+
+function settingsPayload() {
+  return {
+    configPath: els.configPath.value.trim(),
+    remotePath: els.remotePath.value.trim(),
+  };
+}
+
+function fillSettings(settings) {
+  els.configPath.value = settings.configPath || "";
+  els.remotePath.value = settings.remotePath || "";
+}
+
+async function loadSettings() {
+  if (!tauriInvoke) {
+    return;
+  }
+  const settings = await tauriInvoke("get_settings");
+  fillSettings(settings);
+}
+
+async function saveSettings() {
+  els.saveSettingsBtn.disabled = true;
+  els.scanState.textContent = "正在保存";
+  try {
+    const settings = await tauriInvoke("save_settings", {
+      settings: settingsPayload(),
+    });
+    fillSettings(settings);
+    els.scanState.textContent = "设置已保存";
+  } catch (error) {
+    els.scanState.textContent = error.message || String(error);
+  } finally {
+    els.saveSettingsBtn.disabled = false;
+  }
+}
+
+async function scanVideos() {
+  els.scanBtn.disabled = true;
+  els.saveSettingsBtn.disabled = true;
+  els.scanState.textContent = "正在扫描";
+  try {
+    const result = await tauriInvoke("scan_videos", {
+      settings: settingsPayload(),
+    });
+    const truncated = result.truncated ? "，结果已截断" : "";
+    els.scanState.textContent = `已索引 ${result.indexed} 个视频，跳过 ${result.skipped} 项，移除 ${result.removed} 项${truncated}`;
+    await loadVideos();
+  } catch (error) {
+    els.scanState.textContent = error.message || String(error);
+  } finally {
+    els.scanBtn.disabled = false;
+    els.saveSettingsBtn.disabled = false;
   }
 }
 
@@ -163,7 +223,12 @@ els.searchInput.addEventListener("input", () => {
 });
 
 els.refreshBtn.addEventListener("click", refreshStatus);
+els.saveSettingsBtn.addEventListener("click", saveSettings);
+els.scanBtn.addEventListener("click", scanVideos);
 refreshStatus();
+loadSettings().catch((error) => {
+  els.scanState.textContent = error.message || String(error);
+});
 loadVideos().catch((error) => {
   els.libraryMeta.textContent = error.message || String(error);
 });

@@ -70,6 +70,24 @@
         </div>
       </section>
 
+      <section class="settings-panel" aria-label="扫描设置">
+        <div class="settings-fields">
+          <label>
+            rclone.conf
+            <input id="configPath" autocomplete="off" />
+          </label>
+          <label>
+            remote 路径
+            <input id="remotePath" autocomplete="off" placeholder="gd:Media" />
+          </label>
+        </div>
+        <div class="settings-actions">
+          <button id="saveSettingsBtn" type="button">保存</button>
+          <button id="scanBtn" type="button">扫描视频</button>
+          <span id="scanState">等待扫描</span>
+        </div>
+      </section>
+
       <section class="player-surface" aria-label="播放器">
         <div class="empty-player">
           <strong>播放引擎未挂载</strong>

@@ -1,12 +1,14 @@
 use libloading::{Library, Symbol};
 use rusqlite::{params_from_iter, Connection};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     env,
     ffi::{c_char, c_int, c_ulong, c_void, CStr, CString},
     fs,
     path::{Path, PathBuf},
     process::Command,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Serialize)]
@@ -36,6 +38,40 @@ struct VideoList {
     items: Vec<VideoItem>,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppSettings {
+    config_path: String,
+    remote_path: String,
+}
+
+#[derive(Serialize)]
+struct ScanResult {
+    remote_path: String,
+    scanned: usize,
+    indexed: usize,
+    skipped: usize,
+    removed: usize,
+    truncated: bool,
+}
+
+#[derive(Deserialize)]
+struct RcloneListResponse {
+    #[serde(default)]
+    count: usize,
+    #[serde(default)]
+    truncated: bool,
+    #[serde(default)]
+    items: Vec<RcloneListItem>,
+}
+
+#[derive(Deserialize)]
+struct RcloneListItem {
+    remote: String,
+    size: i64,
+    mod_time: String,
+}
+
 #[derive(Serialize)]
 struct VideoItem {
     id: i64,
@@ -52,6 +88,11 @@ struct VideoItem {
     metadata_status: String,
     size: i64,
 }
+
+const VIDEO_EXTENSIONS: &[&str] = &[
+    ".3g2", ".3gp", ".avi", ".flv", ".m2ts", ".m4v", ".mkv", ".mov", ".mp4", ".mpeg", ".mpg",
+    ".mts", ".ogm", ".ogv", ".rmvb", ".ts", ".vob", ".webm", ".wmv",
+];
 
 #[tauri::command]
 fn desktop_status() -> DesktopStatus {
@@ -81,10 +122,22 @@ fn desktop_status() -> DesktopStatus {
 }
 
 #[tauri::command]
+fn get_settings() -> Result<AppSettings, String> {
+    let conn = open_database()?;
+    load_settings(&conn).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn save_settings(settings: AppSettings) -> Result<AppSettings, String> {
+    let conn = open_database()?;
+    save_settings_to_db(&conn, &settings).map_err(|error| error.to_string())?;
+    Ok(settings)
+}
+
+#[tauri::command]
 fn list_videos(query: Option<String>, limit: Option<i64>) -> Result<VideoList, String> {
-    let project_dir = project_dir();
-    let database = project_dir.join("data").join("miraicinema.db");
-    let conn = Connection::open(&database).map_err(|error| error.to_string())?;
+    let database = database_path();
+    let conn = open_database()?;
     let query = query.unwrap_or_default();
     let query = query.trim();
     let limit = limit.unwrap_or(300).clamp(1, 1000);
@@ -192,6 +245,32 @@ fn list_videos(query: Option<String>, limit: Option<i64>) -> Result<VideoList, S
 }
 
 #[tauri::command]
+fn scan_videos(settings: AppSettings) -> Result<ScanResult, String> {
+    let conn = open_database()?;
+    save_settings_to_db(&conn, &settings).map_err(|error| error.to_string())?;
+    let bridge_path = find_rclone_bridge(&project_dir()).ok_or_else(|| {
+        "rclone_bridge.dll was not found. Run scripts/build-rclone-bridge.ps1.".to_string()
+    })?;
+    let config_path =
+        CString::new(settings.config_path.clone()).map_err(|error| error.to_string())?;
+    let remote_path =
+        CString::new(settings.remote_path.clone()).map_err(|error| error.to_string())?;
+    let raw = call_rclone_list(
+        &bridge_path,
+        config_path.as_ptr(),
+        remote_path.as_ptr(),
+        10000,
+    )?;
+    let value: serde_json::Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+    if let Some(error) = value.get("error").and_then(serde_json::Value::as_str) {
+        return Err(error.to_string());
+    }
+    let listing: RcloneListResponse =
+        serde_json::from_value(value).map_err(|error| error.to_string())?;
+    replace_scanned_videos(&conn, &settings.remote_path, listing).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 fn rclone_list(
     config_path: String,
     remote_path: String,
@@ -214,6 +293,205 @@ fn rclone_list(
         return Err(error.to_string());
     }
     Ok(value)
+}
+
+fn open_database() -> Result<Connection, String> {
+    let data_dir = project_dir().join("data");
+    fs::create_dir_all(&data_dir).map_err(|error| error.to_string())?;
+    let conn =
+        Connection::open(data_dir.join("miraicinema.db")).map_err(|error| error.to_string())?;
+    init_database(&conn).map_err(|error| error.to_string())?;
+    Ok(conn)
+}
+
+fn init_database(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+        [],
+    )?;
+    conn.execute(
+        r#"
+        CREATE TABLE IF NOT EXISTS videos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            remote_path TEXT NOT NULL,
+            rel_path TEXT NOT NULL,
+            name TEXT NOT NULL,
+            size INTEGER NOT NULL,
+            mime_type TEXT NOT NULL,
+            mod_time TEXT NOT NULL,
+            scanned_at TEXT NOT NULL,
+            UNIQUE(remote_path, rel_path)
+        )
+        "#,
+        [],
+    )?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_videos_remote_name ON videos(remote_path, name)",
+        [],
+    )?;
+    let existing = conn
+        .prepare("PRAGMA table_info(videos)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    let columns = [
+        ("media_type", "TEXT NOT NULL DEFAULT ''"),
+        ("parsed_title", "TEXT NOT NULL DEFAULT ''"),
+        ("parsed_year", "INTEGER"),
+        ("season_number", "INTEGER"),
+        ("episode_number", "INTEGER"),
+        ("episode_title", "TEXT NOT NULL DEFAULT ''"),
+        ("display_title", "TEXT NOT NULL DEFAULT ''"),
+        ("chinese_title", "TEXT NOT NULL DEFAULT ''"),
+        ("original_title", "TEXT NOT NULL DEFAULT ''"),
+        ("release_year", "INTEGER"),
+        ("poster_url", "TEXT NOT NULL DEFAULT ''"),
+        ("overview", "TEXT NOT NULL DEFAULT ''"),
+        ("cast_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("metadata_source", "TEXT NOT NULL DEFAULT ''"),
+        ("metadata_id", "TEXT NOT NULL DEFAULT ''"),
+        ("metadata_status", "TEXT NOT NULL DEFAULT 'pending'"),
+        ("metadata_error", "TEXT NOT NULL DEFAULT ''"),
+        ("metadata_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("enriched_at", "TEXT NOT NULL DEFAULT ''"),
+    ];
+    for (name, declaration) in columns {
+        if !existing.contains(name) {
+            conn.execute(
+                &format!("ALTER TABLE videos ADD COLUMN {name} {declaration}"),
+                [],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn load_settings(conn: &Connection) -> rusqlite::Result<AppSettings> {
+    let config_path = setting_value(conn, "config_path")?.unwrap_or_default();
+    let remote_path = setting_value(conn, "remote_path")?.unwrap_or_default();
+    Ok(AppSettings {
+        config_path,
+        remote_path,
+    })
+}
+
+fn setting_value(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+    let mut statement = conn.prepare("SELECT value FROM settings WHERE key = ?")?;
+    let mut rows = statement.query([key])?;
+    if let Some(row) = rows.next()? {
+        Ok(Some(row.get(0)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn save_settings_to_db(conn: &Connection, settings: &AppSettings) -> rusqlite::Result<()> {
+    for (key, value) in [
+        ("config_path", settings.config_path.trim()),
+        ("remote_path", settings.remote_path.trim()),
+    ] {
+        conn.execute(
+            r#"
+            INSERT INTO settings(key, value) VALUES(?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            "#,
+            (key, value),
+        )?;
+    }
+    Ok(())
+}
+
+fn replace_scanned_videos(
+    conn: &Connection,
+    remote_path: &str,
+    listing: RcloneListResponse,
+) -> rusqlite::Result<ScanResult> {
+    let scanned_at = scan_marker();
+    let mut indexed = 0;
+    let mut skipped = 0;
+    for item in listing.items {
+        if !is_video_path(&item.remote) {
+            skipped += 1;
+            continue;
+        }
+        let name = file_name(&item.remote);
+        let mime_type = video_mime_type(&item.remote);
+        conn.execute(
+            r#"
+            INSERT INTO videos(remote_path, rel_path, name, size, mime_type, mod_time, scanned_at)
+            VALUES(?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(remote_path, rel_path) DO UPDATE SET
+                name = excluded.name,
+                size = excluded.size,
+                mime_type = excluded.mime_type,
+                mod_time = excluded.mod_time,
+                scanned_at = excluded.scanned_at
+            "#,
+            (
+                remote_path,
+                item.remote,
+                name,
+                item.size,
+                mime_type,
+                item.mod_time,
+                &scanned_at,
+            ),
+        )?;
+        indexed += 1;
+    }
+    let removed = if listing.truncated {
+        0
+    } else {
+        conn.execute(
+            "DELETE FROM videos WHERE remote_path = ? AND scanned_at <> ?",
+            (remote_path, &scanned_at),
+        )?
+    };
+    Ok(ScanResult {
+        remote_path: remote_path.to_string(),
+        scanned: listing.count,
+        indexed,
+        skipped,
+        removed,
+        truncated: listing.truncated,
+    })
+}
+
+fn is_video_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    VIDEO_EXTENSIONS
+        .iter()
+        .any(|extension| lower.ends_with(extension))
+}
+
+fn file_name(path: &str) -> String {
+    path.rsplit(|value| value == '/' || value == '\\')
+        .next()
+        .filter(|value| !value.is_empty())
+        .unwrap_or(path)
+        .to_string()
+}
+
+fn video_mime_type(path: &str) -> &'static str {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".mkv") {
+        "video/x-matroska"
+    } else if lower.ends_with(".mp4") || lower.ends_with(".m4v") {
+        "video/mp4"
+    } else if lower.ends_with(".webm") {
+        "video/webm"
+    } else if lower.ends_with(".avi") {
+        "video/x-msvideo"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn scan_marker() -> String {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_secs())
+        .unwrap_or_default();
+    format!("tauri:{seconds}")
 }
 
 fn probe_libmpv(project_dir: &Path) -> Probe {
@@ -557,6 +835,10 @@ fn project_dir() -> PathBuf {
         .unwrap_or(cwd)
 }
 
+fn database_path() -> PathBuf {
+    project_dir().join("data").join("miraicinema.db")
+}
+
 fn display_path(path: &Path) -> String {
     path.display().to_string()
 }
@@ -567,7 +849,10 @@ pub fn run() {
         .plugin(tauri_plugin_log::Builder::default().build())
         .invoke_handler(tauri::generate_handler![
             desktop_status,
+            get_settings,
+            save_settings,
             list_videos,
+            scan_videos,
             rclone_list
         ])
         .run(tauri::generate_context!())
