@@ -66,6 +66,24 @@ button:disabled {
   color: #ada69a;
 }
 
+.page-tabs {
+  display: flex;
+  gap: 8px;
+}
+
+.page-tab.is-active {
+  border-color: #c9b57a;
+  color: #fff4cf;
+}
+
+.page-view {
+  display: none;
+}
+
+.page-view.is-active {
+  display: block;
+}
+
 .status-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -181,6 +199,10 @@ button:disabled {
 .settings-actions span {
   color: #999186;
   font-size: 13px;
+}
+
+.settings-actions-bottom {
+  margin-bottom: 14px;
 }
 
 .path-list {

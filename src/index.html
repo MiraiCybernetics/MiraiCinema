@@ -13,111 +13,184 @@
           <h1>MiraiCinema</h1>
           <p id="subtitle">Tauri 桌面播放器</p>
         </div>
-        <button id="refreshBtn" type="button">重新检测</button>
+        <nav class="page-tabs" aria-label="主导航">
+          <button class="page-tab is-active" type="button" data-page="library">媒体库</button>
+          <button class="page-tab" type="button" data-page="settings">配置</button>
+        </nav>
       </header>
 
-      <section class="status-grid" aria-label="运行环境">
-        <article class="status-card" id="libmpvCard">
-          <span class="status-dot"></span>
-          <div>
-            <h2>libmpv</h2>
-            <p class="detail">等待检测</p>
-            <p class="path"></p>
-          </div>
-        </article>
-
-        <article class="status-card" id="rcloneCard">
-          <span class="status-dot"></span>
-          <div>
-            <h2>rclone bridge</h2>
-            <p class="detail">等待检测</p>
-            <p class="path"></p>
-          </div>
-        </article>
-
-        <article class="status-card" id="goCard">
-          <span class="status-dot"></span>
-          <div>
-            <h2>Go</h2>
-            <p class="detail">等待检测</p>
-            <p class="path"></p>
-          </div>
-        </article>
-      </section>
-
-      <section class="workspace">
-        <div class="panel">
-          <div class="panel-title">
-            <h2>本地路径</h2>
-          </div>
-          <dl class="path-list">
+      <section id="libraryPage" class="page-view is-active">
+        <section class="player-surface" aria-label="播放器">
+          <div class="player-panel">
+            <div id="videoSurface" class="video-surface"></div>
             <div>
-              <dt>项目目录</dt>
-              <dd id="projectDir">-</dd>
+              <p id="playerStatus" class="player-status">未播放</p>
+              <strong id="playerTitle">选择一个视频开始播放</strong>
             </div>
+            <div class="player-controls">
+              <button id="pauseBtn" type="button" disabled>暂停</button>
+              <button id="resumeBtn" type="button" disabled>继续</button>
+              <button id="backBtn" type="button" disabled>-30s</button>
+              <button id="forwardBtn" type="button" disabled>+30s</button>
+              <button id="stopBtn" type="button" disabled>停止</button>
+              <label class="volume-control">
+                音量
+                <input id="volumeSlider" type="range" min="0" max="150" value="100" disabled />
+              </label>
+            </div>
+          </div>
+        </section>
+
+        <section class="library-panel" aria-label="视频库">
+          <div class="library-toolbar">
             <div>
-              <dt>数据目录</dt>
-              <dd id="dataDir">-</dd>
+              <h2>视频库</h2>
+              <p id="libraryMeta">等待读取 SQLite</p>
             </div>
-          </dl>
-        </div>
+            <input id="searchInput" type="search" placeholder="搜索标题、路径、演员、状态" />
+          </div>
+          <div id="videoList" class="video-list"></div>
+        </section>
+      </section>
 
-        <div class="panel">
+      <section id="settingsPage" class="page-view">
+        <section class="settings-panel" aria-label="扫描设置">
           <div class="panel-title">
-            <h2>重构状态</h2>
+            <h2>媒体源</h2>
           </div>
-          <ul id="notes" class="notes"></ul>
-        </div>
-      </section>
-
-      <section class="settings-panel" aria-label="扫描设置">
-        <div class="settings-fields">
-          <label>
-            rclone.conf
-            <input id="configPath" autocomplete="off" />
-          </label>
-          <label>
-            remote 路径
-            <input id="remotePath" autocomplete="off" placeholder="gd:Media" />
-          </label>
-        </div>
-        <div class="settings-actions">
-          <button id="saveSettingsBtn" type="button">保存</button>
-          <button id="scanBtn" type="button">扫描视频</button>
-          <span id="scanState">等待扫描</span>
-        </div>
-      </section>
-
-      <section class="player-surface" aria-label="播放器">
-        <div class="player-panel">
-          <div id="videoSurface" class="video-surface"></div>
-          <div>
-            <p id="playerStatus" class="player-status">未播放</p>
-            <strong id="playerTitle">选择一个视频开始播放</strong>
-          </div>
-          <div class="player-controls">
-            <button id="pauseBtn" type="button" disabled>暂停</button>
-            <button id="resumeBtn" type="button" disabled>继续</button>
-            <button id="backBtn" type="button" disabled>-30s</button>
-            <button id="forwardBtn" type="button" disabled>+30s</button>
-            <button id="stopBtn" type="button" disabled>停止</button>
-            <label class="volume-control">
-              音量
-              <input id="volumeSlider" type="range" min="0" max="150" value="100" disabled />
+          <div class="settings-fields">
+            <label>
+              rclone.conf
+              <input id="configPath" autocomplete="off" />
+            </label>
+            <label>
+              remote 路径
+              <input id="remotePath" autocomplete="off" placeholder="gd:Media" />
             </label>
           </div>
-        </div>
-      </section>
-
-      <section class="library-panel" aria-label="视频库">
-        <div class="library-toolbar">
-          <div>
-            <h2>视频库</h2>
-            <p id="libraryMeta">等待读取 SQLite</p>
+          <div class="settings-actions">
+            <button id="scanBtn" type="button">扫描视频</button>
+            <span id="scanState">等待扫描</span>
           </div>
-          <input id="searchInput" type="search" placeholder="搜索标题、路径、演员、状态" />
+        </section>
+
+        <section class="settings-panel" aria-label="元数据设置">
+          <div class="panel-title">
+            <h2>元数据</h2>
+          </div>
+          <div class="settings-fields">
+            <label>
+              LLM API Key
+              <input id="llmApiKey" autocomplete="off" type="password" />
+            </label>
+            <label>
+              LLM Base URL
+              <input id="llmBaseUrl" autocomplete="off" />
+            </label>
+            <label>
+              LLM Model
+              <input id="llmModel" autocomplete="off" />
+            </label>
+            <label>
+              LLM RPM
+              <input id="llmRpm" autocomplete="off" inputmode="numeric" />
+            </label>
+            <label>
+              TMDB API Key
+              <input id="tmdbApiKey" autocomplete="off" type="password" />
+            </label>
+            <label>
+              TMDB Language
+              <input id="tmdbLanguage" autocomplete="off" />
+            </label>
+            <label>
+              Metadata Workers
+              <input id="metadataWorkers" autocomplete="off" inputmode="numeric" />
+            </label>
+          </div>
+        </section>
+
+        <section class="settings-panel" aria-label="缓存设置">
+          <div class="panel-title">
+            <h2>缓存</h2>
+          </div>
+          <div class="settings-fields">
+            <label>
+              VFS Cache Dir
+              <input id="vfsCacheDir" autocomplete="off" />
+            </label>
+            <label>
+              VFS Cache Max Size
+              <input id="vfsCacheMaxSize" autocomplete="off" />
+            </label>
+            <label>
+              VFS Cache Max Age
+              <input id="vfsCacheMaxAge" autocomplete="off" />
+            </label>
+          </div>
+          <div class="settings-actions">
+            <button id="saveSettingsBtn" type="button">保存配置</button>
+            <span id="settingsState">配置保存在 SQLite</span>
+          </div>
+        </section>
+
+        <section class="status-grid" aria-label="运行环境">
+          <article class="status-card" id="libmpvCard">
+            <span class="status-dot"></span>
+            <div>
+              <h2>libmpv</h2>
+              <p class="detail">等待检测</p>
+              <p class="path"></p>
+            </div>
+          </article>
+
+          <article class="status-card" id="rcloneCard">
+            <span class="status-dot"></span>
+            <div>
+              <h2>rclone bridge</h2>
+              <p class="detail">等待检测</p>
+              <p class="path"></p>
+            </div>
+          </article>
+
+          <article class="status-card" id="goCard">
+            <span class="status-dot"></span>
+            <div>
+              <h2>Go</h2>
+              <p class="detail">等待检测</p>
+              <p class="path"></p>
+            </div>
+          </article>
+        </section>
+
+        <section class="workspace">
+          <div class="panel">
+            <div class="panel-title">
+              <h2>本地路径</h2>
+            </div>
+            <dl class="path-list">
+              <div>
+                <dt>项目目录</dt>
+                <dd id="projectDir">-</dd>
+              </div>
+              <div>
+                <dt>数据目录</dt>
+                <dd id="dataDir">-</dd>
+              </div>
+            </dl>
+          </div>
+
+          <div class="panel">
+            <div class="panel-title">
+              <h2>状态</h2>
+            </div>
+            <ul id="notes" class="notes"></ul>
+          </div>
+        </section>
+
+        <div class="settings-actions settings-actions-bottom">
+          <button id="refreshBtn" type="button">重新检测</button>
         </div>
-        <div id="videoList" class="video-list"></div>
       </section>
     </main>
     <script src="./main.js"></script>

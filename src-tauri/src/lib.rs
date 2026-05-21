@@ -53,11 +53,21 @@ struct VideoList {
     items: Vec<VideoItem>,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
 struct AppSettings {
     config_path: String,
     remote_path: String,
+    llm_api_key: String,
+    llm_base_url: String,
+    llm_model: String,
+    llm_rpm: String,
+    tmdb_api_key: String,
+    tmdb_language: String,
+    metadata_workers: String,
+    vfs_cache_dir: String,
+    vfs_cache_max_size: String,
+    vfs_cache_max_age: String,
 }
 
 #[derive(Serialize)]
@@ -539,12 +549,39 @@ fn init_database(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 fn load_settings(conn: &Connection) -> rusqlite::Result<AppSettings> {
-    let config_path = setting_value(conn, "config_path")?.unwrap_or_default();
-    let remote_path = setting_value(conn, "remote_path")?.unwrap_or_default();
     Ok(AppSettings {
-        config_path,
-        remote_path,
+        config_path: setting_with_default(conn, "config_path")?,
+        remote_path: setting_with_default(conn, "remote_path")?,
+        llm_api_key: setting_with_default(conn, "llm_api_key")?,
+        llm_base_url: setting_with_default(conn, "llm_base_url")?,
+        llm_model: setting_with_default(conn, "llm_model")?,
+        llm_rpm: setting_with_default(conn, "llm_rpm")?,
+        tmdb_api_key: setting_with_default(conn, "tmdb_api_key")?,
+        tmdb_language: setting_with_default(conn, "tmdb_language")?,
+        metadata_workers: setting_with_default(conn, "metadata_workers")?,
+        vfs_cache_dir: setting_with_default(conn, "vfs_cache_dir")?,
+        vfs_cache_max_size: setting_with_default(conn, "vfs_cache_max_size")?,
+        vfs_cache_max_age: setting_with_default(conn, "vfs_cache_max_age")?,
     })
+}
+
+fn setting_with_default(conn: &Connection, key: &str) -> rusqlite::Result<String> {
+    Ok(setting_value(conn, key)?.unwrap_or_else(|| default_setting_value(key)))
+}
+
+fn default_setting_value(key: &str) -> String {
+    match key {
+        "llm_base_url" => "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "llm_model" => "qwen3.6-plus",
+        "llm_rpm" => "60",
+        "tmdb_language" => "zh-CN",
+        "metadata_workers" => "16",
+        "vfs_cache_dir" => "data/vfs-cache",
+        "vfs_cache_max_size" => "10G",
+        "vfs_cache_max_age" => "2h",
+        _ => "",
+    }
+    .to_string()
 }
 
 fn setting_value(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
@@ -561,6 +598,16 @@ fn save_settings_to_db(conn: &Connection, settings: &AppSettings) -> rusqlite::R
     for (key, value) in [
         ("config_path", settings.config_path.trim()),
         ("remote_path", settings.remote_path.trim()),
+        ("llm_api_key", settings.llm_api_key.trim()),
+        ("llm_base_url", settings.llm_base_url.trim()),
+        ("llm_model", settings.llm_model.trim()),
+        ("llm_rpm", settings.llm_rpm.trim()),
+        ("tmdb_api_key", settings.tmdb_api_key.trim()),
+        ("tmdb_language", settings.tmdb_language.trim()),
+        ("metadata_workers", settings.metadata_workers.trim()),
+        ("vfs_cache_dir", settings.vfs_cache_dir.trim()),
+        ("vfs_cache_max_size", settings.vfs_cache_max_size.trim()),
+        ("vfs_cache_max_age", settings.vfs_cache_max_age.trim()),
     ] {
         conn.execute(
             r#"

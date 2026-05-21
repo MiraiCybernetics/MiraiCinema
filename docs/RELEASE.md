@@ -14,6 +14,7 @@ This is the first local Tauri desktop release of MiraiCinema.
 - Streams video through the rclone bridge with HTTP Range support.
 - Starts playback through the dynamically loaded libmpv client API.
 - Renders playback into a Windows native child surface inside the Tauri window.
+- Stores runtime configuration in SQLite and exposes it through a dedicated configuration page.
 - Keeps the legacy Python implementation under `legacy/python/` for reference during migration.
 
 Known limitations:

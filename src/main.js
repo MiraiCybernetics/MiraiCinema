@@ -4,6 +4,8 @@ let surfaceSyncTimer = 0;
 
 const els = {
   subtitle: document.querySelector("#subtitle"),
+  pageTabs: [...document.querySelectorAll(".page-tab")],
+  pages: [...document.querySelectorAll(".page-view")],
   refreshBtn: document.querySelector("#refreshBtn"),
   projectDir: document.querySelector("#projectDir"),
   dataDir: document.querySelector("#dataDir"),
@@ -13,9 +15,20 @@ const els = {
   goCard: document.querySelector("#goCard"),
   configPath: document.querySelector("#configPath"),
   remotePath: document.querySelector("#remotePath"),
+  llmApiKey: document.querySelector("#llmApiKey"),
+  llmBaseUrl: document.querySelector("#llmBaseUrl"),
+  llmModel: document.querySelector("#llmModel"),
+  llmRpm: document.querySelector("#llmRpm"),
+  tmdbApiKey: document.querySelector("#tmdbApiKey"),
+  tmdbLanguage: document.querySelector("#tmdbLanguage"),
+  metadataWorkers: document.querySelector("#metadataWorkers"),
+  vfsCacheDir: document.querySelector("#vfsCacheDir"),
+  vfsCacheMaxSize: document.querySelector("#vfsCacheMaxSize"),
+  vfsCacheMaxAge: document.querySelector("#vfsCacheMaxAge"),
   saveSettingsBtn: document.querySelector("#saveSettingsBtn"),
   scanBtn: document.querySelector("#scanBtn"),
   scanState: document.querySelector("#scanState"),
+  settingsState: document.querySelector("#settingsState"),
   libraryMeta: document.querySelector("#libraryMeta"),
   searchInput: document.querySelector("#searchInput"),
   videoList: document.querySelector("#videoList"),
@@ -52,6 +65,20 @@ function renderStatus(status) {
   }
 }
 
+function setPage(pageName) {
+  for (const tab of els.pageTabs) {
+    tab.classList.toggle("is-active", tab.dataset.page === pageName);
+  }
+  for (const page of els.pages) {
+    page.classList.toggle("is-active", page.id === `${pageName}Page`);
+  }
+  if (pageName === "library") {
+    scheduleSurfaceSync();
+  } else {
+    syncPlayerSurface(false).catch(() => {});
+  }
+}
+
 async function refreshStatus() {
   els.refreshBtn.disabled = true;
   try {
@@ -80,12 +107,32 @@ function settingsPayload() {
   return {
     configPath: els.configPath.value.trim(),
     remotePath: els.remotePath.value.trim(),
+    llmApiKey: els.llmApiKey.value.trim(),
+    llmBaseUrl: els.llmBaseUrl.value.trim(),
+    llmModel: els.llmModel.value.trim(),
+    llmRpm: els.llmRpm.value.trim(),
+    tmdbApiKey: els.tmdbApiKey.value.trim(),
+    tmdbLanguage: els.tmdbLanguage.value.trim(),
+    metadataWorkers: els.metadataWorkers.value.trim(),
+    vfsCacheDir: els.vfsCacheDir.value.trim(),
+    vfsCacheMaxSize: els.vfsCacheMaxSize.value.trim(),
+    vfsCacheMaxAge: els.vfsCacheMaxAge.value.trim(),
   };
 }
 
 function fillSettings(settings) {
   els.configPath.value = settings.configPath || "";
   els.remotePath.value = settings.remotePath || "";
+  els.llmApiKey.value = settings.llmApiKey || "";
+  els.llmBaseUrl.value = settings.llmBaseUrl || "";
+  els.llmModel.value = settings.llmModel || "";
+  els.llmRpm.value = settings.llmRpm || "";
+  els.tmdbApiKey.value = settings.tmdbApiKey || "";
+  els.tmdbLanguage.value = settings.tmdbLanguage || "";
+  els.metadataWorkers.value = settings.metadataWorkers || "";
+  els.vfsCacheDir.value = settings.vfsCacheDir || "";
+  els.vfsCacheMaxSize.value = settings.vfsCacheMaxSize || "";
+  els.vfsCacheMaxAge.value = settings.vfsCacheMaxAge || "";
 }
 
 async function loadSettings() {
@@ -98,15 +145,15 @@ async function loadSettings() {
 
 async function saveSettings() {
   els.saveSettingsBtn.disabled = true;
-  els.scanState.textContent = "正在保存";
+  els.settingsState.textContent = "正在保存";
   try {
     const settings = await tauriInvoke("save_settings", {
       settings: settingsPayload(),
     });
     fillSettings(settings);
-    els.scanState.textContent = "设置已保存";
+    els.settingsState.textContent = "配置已保存";
   } catch (error) {
-    els.scanState.textContent = error.message || String(error);
+    els.settingsState.textContent = error.message || String(error);
   } finally {
     els.saveSettingsBtn.disabled = false;
   }
@@ -691,6 +738,9 @@ els.searchInput.addEventListener("input", () => {
 els.refreshBtn.addEventListener("click", refreshStatus);
 els.saveSettingsBtn.addEventListener("click", saveSettings);
 els.scanBtn.addEventListener("click", scanVideos);
+for (const tab of els.pageTabs) {
+  tab.addEventListener("click", () => setPage(tab.dataset.page));
+}
 els.pauseBtn.addEventListener("click", () => pausePlayer(true));
 els.resumeBtn.addEventListener("click", () => pausePlayer(false));
 els.backBtn.addEventListener("click", () => seekPlayer(-30));
