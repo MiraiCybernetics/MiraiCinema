@@ -1,6 +1,8 @@
 const tauriInvoke = window.__TAURI__?.core?.invoke;
 let playerActive = false;
 let surfaceSyncTimer = 0;
+let runtimePreparePending = false;
+let runtimePrepared = false;
 
 const els = {
   subtitle: document.querySelector("#subtitle"),
@@ -152,6 +154,8 @@ async function saveSettings() {
     });
     fillSettings(settings);
     els.settingsState.textContent = "配置已保存";
+    runtimePrepared = false;
+    preparePlaybackRuntime({ force: true }).catch(() => {});
   } catch (error) {
     els.settingsState.textContent = error.message || String(error);
   } finally {
@@ -250,6 +254,34 @@ async function syncPlayerSurface(visible = playerActive) {
   await tauriInvoke("set_player_surface", {
     bounds: playerSurfaceBounds(visible),
   });
+}
+
+async function preparePlaybackRuntime({ force = false } = {}) {
+  if (!tauriInvoke) {
+    return;
+  }
+  if (runtimePreparePending || (runtimePrepared && !force)) {
+    return;
+  }
+  runtimePreparePending = true;
+  if (force) {
+    els.settingsState.textContent = "配置已保存，正在准备播放环境";
+  }
+  try {
+    await syncPlayerSurface(false);
+    await tauriInvoke("prepare_playback");
+    runtimePrepared = true;
+    if (force) {
+      els.settingsState.textContent = "配置已保存，播放环境已准备";
+    }
+  } catch (error) {
+    runtimePrepared = false;
+    if (force) {
+      els.settingsState.textContent = `配置已保存，播放预热失败：${errorMessage(error)}`;
+    }
+  } finally {
+    runtimePreparePending = false;
+  }
 }
 
 function scheduleSurfaceSync() {
@@ -706,6 +738,7 @@ async function stopPlayer() {
   try {
     await tauriInvoke("player_stop");
     playerActive = false;
+    runtimePrepared = false;
     setPlayerEnabled(false);
     setPlayerInfo("未播放", "选择一个视频开始播放");
     await syncPlayerSurface(false);
@@ -749,11 +782,15 @@ els.stopBtn.addEventListener("click", stopPlayer);
 els.volumeSlider.addEventListener("change", setPlayerVolume);
 window.addEventListener("resize", scheduleSurfaceSync);
 window.addEventListener("scroll", scheduleSurfaceSync, true);
-refreshStatus();
-loadSettings().catch((error) => {
-  els.scanState.textContent = error.message || String(error);
-});
-loadVideos().catch((error) => {
-  els.libraryMeta.textContent = error.message || String(error);
-});
-syncPlayerSurface(false).catch(() => {});
+window.setTimeout(() => {
+  loadSettings().catch((error) => {
+    els.scanState.textContent = error.message || String(error);
+  });
+  loadVideos().catch((error) => {
+    els.libraryMeta.textContent = error.message || String(error);
+  });
+}, 0);
+window.setTimeout(refreshStatus, 160);
+window.setTimeout(() => {
+  preparePlaybackRuntime().catch(() => {});
+}, 1200);

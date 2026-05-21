@@ -1,13 +1,12 @@
-use libloading::{Library, Symbol};
+use libloading::Library;
 use rusqlite::{params_from_iter, Connection};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     env,
-    ffi::{c_char, c_int, c_ulong, c_void, CStr, CString},
+    ffi::{c_char, c_int, c_void, CStr, CString},
     fs,
     path::{Path, PathBuf},
-    process::Command,
     sync::{Mutex, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -169,12 +168,18 @@ static MPV_PLAYER: OnceLock<Mutex<Option<MpvPlayer>>> = OnceLock::new();
 static PLAYBACK_SURFACE: OnceLock<Mutex<Option<PlaybackSurface>>> = OnceLock::new();
 
 #[tauri::command]
-fn desktop_status() -> DesktopStatus {
+async fn desktop_status() -> Result<DesktopStatus, String> {
+    tauri::async_runtime::spawn_blocking(desktop_status_blocking)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+fn desktop_status_blocking() -> DesktopStatus {
     let project_dir = project_dir();
     let data_dir = project_dir.join("data");
     let libmpv = probe_libmpv(&project_dir);
     let rclone = probe_rclone_bridge(&project_dir);
-    let go = probe_command("go", &["version"]);
+    let go = probe_command("go");
 
     DesktopStatus {
         app_name: "MiraiCinema".to_string(),
@@ -187,7 +192,8 @@ fn desktop_status() -> DesktopStatus {
         notes: vec![
             "Tauri now owns the desktop shell; this path does not start the Python HTTP server."
                 .to_string(),
-            "libmpv is loaded dynamically so the bundled DLL can provide codec coverage."
+            "Runtime probes avoid initializing libmpv or rclone during startup.".to_string(),
+            "libmpv is initialized lazily so the bundled DLL can provide codec coverage."
                 .to_string(),
             "rclone is loaded through a Go c-shared bridge instead of shelling out to rclone.exe."
                 .to_string(),
@@ -209,7 +215,13 @@ fn save_settings(settings: AppSettings) -> Result<AppSettings, String> {
 }
 
 #[tauri::command]
-fn list_videos(query: Option<String>, limit: Option<i64>) -> Result<VideoList, String> {
+async fn list_videos(query: Option<String>, limit: Option<i64>) -> Result<VideoList, String> {
+    tauri::async_runtime::spawn_blocking(move || list_videos_blocking(query, limit))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn list_videos_blocking(query: Option<String>, limit: Option<i64>) -> Result<VideoList, String> {
     let database = database_path();
     let conn = open_database()?;
     let query = query.unwrap_or_default();
@@ -319,7 +331,13 @@ fn list_videos(query: Option<String>, limit: Option<i64>) -> Result<VideoList, S
 }
 
 #[tauri::command]
-fn scan_videos(settings: AppSettings) -> Result<ScanResult, String> {
+async fn scan_videos(settings: AppSettings) -> Result<ScanResult, String> {
+    tauri::async_runtime::spawn_blocking(move || scan_videos_blocking(settings))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn scan_videos_blocking(settings: AppSettings) -> Result<ScanResult, String> {
     let conn = open_database()?;
     save_settings_to_db(&conn, &settings).map_err(|error| error.to_string())?;
     let bridge_path = find_rclone_bridge(&project_dir()).ok_or_else(|| {
@@ -345,7 +363,19 @@ fn scan_videos(settings: AppSettings) -> Result<ScanResult, String> {
 }
 
 #[tauri::command]
-fn rclone_list(
+async fn rclone_list(
+    config_path: String,
+    remote_path: String,
+    limit: Option<i32>,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        rclone_list_blocking(config_path, remote_path, limit)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn rclone_list_blocking(
     config_path: String,
     remote_path: String,
     limit: Option<i32>,
@@ -370,26 +400,20 @@ fn rclone_list(
 }
 
 #[tauri::command]
-fn play_video(id: i64) -> Result<PlayResult, String> {
+async fn play_video(id: i64) -> Result<PlayResult, String> {
+    tauri::async_runtime::spawn_blocking(move || play_video_blocking(id))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn play_video_blocking(id: i64) -> Result<PlayResult, String> {
     let conn = open_database()?;
     let settings = load_settings(&conn).map_err(|error| error.to_string())?;
     if settings.remote_path.trim().is_empty() {
         return Err("remote path is required before playback".to_string());
     }
     let video = video_for_playback(&conn, id)?;
-    let bridge_path = find_rclone_bridge(&project_dir()).ok_or_else(|| {
-        "rclone_bridge.dll was not found. Run scripts/build-rclone-bridge.ps1.".to_string()
-    })?;
-    let config_path = CString::new(settings.config_path).map_err(|error| error.to_string())?;
-    let remote_path = CString::new(settings.remote_path).map_err(|error| error.to_string())?;
-    let raw =
-        call_rclone_start_stream_server(&bridge_path, config_path.as_ptr(), remote_path.as_ptr())?;
-    let value: serde_json::Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
-    if let Some(error) = value.get("error").and_then(serde_json::Value::as_str) {
-        return Err(error.to_string());
-    }
-    let stream: StreamServerResponse =
-        serde_json::from_value(value).map_err(|error| error.to_string())?;
+    let stream = start_stream_server(&settings)?;
     let url = format!(
         "{}/stream?path={}",
         stream.base_url.trim_end_matches('/'),
@@ -401,6 +425,45 @@ fn play_video(id: i64) -> Result<PlayResult, String> {
         title: video.title,
         url,
     })
+}
+
+#[tauri::command]
+async fn prepare_playback() -> Result<PlayerCommandResult, String> {
+    tauri::async_runtime::spawn_blocking(prepare_playback_blocking)
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn prepare_playback_blocking() -> Result<PlayerCommandResult, String> {
+    let conn = open_database()?;
+    let settings = load_settings(&conn).map_err(|error| error.to_string())?;
+    if !settings.remote_path.trim().is_empty() {
+        start_stream_server(&settings)?;
+    }
+    prepare_mpv_player()?;
+    Ok(PlayerCommandResult {
+        status: "prepared".to_string(),
+    })
+}
+
+fn start_stream_server(settings: &AppSettings) -> Result<StreamServerResponse, String> {
+    if settings.remote_path.trim().is_empty() {
+        return Err("remote path is required before playback".to_string());
+    }
+    let bridge_path = find_rclone_bridge(&project_dir()).ok_or_else(|| {
+        "rclone_bridge.dll was not found. Run scripts/build-rclone-bridge.ps1.".to_string()
+    })?;
+    let config_path =
+        CString::new(settings.config_path.clone()).map_err(|error| error.to_string())?;
+    let remote_path =
+        CString::new(settings.remote_path.clone()).map_err(|error| error.to_string())?;
+    let raw =
+        call_rclone_start_stream_server(&bridge_path, config_path.as_ptr(), remote_path.as_ptr())?;
+    let value: serde_json::Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+    if let Some(error) = value.get("error").and_then(serde_json::Value::as_str) {
+        return Err(error.to_string());
+    }
+    serde_json::from_value(value).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -757,61 +820,11 @@ fn probe_libmpv(project_dir: &Path) -> Probe {
         };
     };
 
-    let result: Result<c_ulong, String> = (|| unsafe {
-        type ApiVersion = unsafe extern "C" fn() -> c_ulong;
-        type Create = unsafe extern "C" fn() -> *mut c_void;
-        type Initialize = unsafe extern "C" fn(*mut c_void) -> c_int;
-        type TerminateDestroy = unsafe extern "C" fn(*mut c_void);
-        type ErrorString = unsafe extern "C" fn(c_int) -> *const c_char;
-
-        let library = Library::new(&path).map_err(|error| error.to_string())?;
-        let api_version: Symbol<ApiVersion> = library
-            .get(b"mpv_client_api_version\0")
-            .map_err(|error| error.to_string())?;
-        let create: Symbol<Create> = library
-            .get(b"mpv_create\0")
-            .map_err(|error| error.to_string())?;
-        let initialize: Symbol<Initialize> = library
-            .get(b"mpv_initialize\0")
-            .map_err(|error| error.to_string())?;
-        let terminate_destroy: Symbol<TerminateDestroy> = library
-            .get(b"mpv_terminate_destroy\0")
-            .map_err(|error| error.to_string())?;
-        let error_string: Symbol<ErrorString> = library
-            .get(b"mpv_error_string\0")
-            .map_err(|error| error.to_string())?;
-
-        let version = api_version();
-        let handle = create();
-        if handle.is_null() {
-            Err("mpv_create returned null".to_string())
-        } else {
-            let code = initialize(handle);
-            terminate_destroy(handle);
-            if code == 0 {
-                Ok(version)
-            } else {
-                let text = CStr::from_ptr(error_string(code))
-                    .to_string_lossy()
-                    .into_owned();
-                Err(format!("mpv_initialize failed: {text} ({code})"))
-            }
-        }
-    })();
-
-    match result {
-        Ok(version) => Probe {
-            ok: true,
-            label: "libmpv".to_string(),
-            path: Some(display_path(&path)),
-            detail: format!("mpv client API version {}; core initialized", version),
-        },
-        Err(error) => Probe {
-            ok: false,
-            label: "libmpv".to_string(),
-            path: Some(display_path(&path)),
-            detail: error.to_string(),
-        },
+    Probe {
+        ok: true,
+        label: "libmpv".to_string(),
+        path: Some(display_path(&path)),
+        detail: "found; initialization is deferred until playback".to_string(),
     }
 }
 
@@ -993,6 +1006,17 @@ fn clamp_window_i32(value: f64) -> i32 {
 }
 
 fn play_url_with_mpv(url: &str) -> Result<(), String> {
+    with_loaded_mpv_player(|player| player.load_url(url))
+}
+
+fn prepare_mpv_player() -> Result<(), String> {
+    with_loaded_mpv_player(|_| Ok(()))
+}
+
+fn with_loaded_mpv_player<F>(action: F) -> Result<(), String>
+where
+    F: FnOnce(&mut MpvPlayer) -> Result<(), String>,
+{
     let path = find_libmpv(&project_dir())
         .ok_or_else(|| "libmpv-2.dll was not found for playback".to_string())?;
     let path = fs::canonicalize(&path).unwrap_or(path);
@@ -1008,10 +1032,10 @@ fn play_url_with_mpv(url: &str) -> Result<(), String> {
     if should_reload {
         *guard = Some(MpvPlayer::new(path, wid)?);
     }
-    guard
+    let player = guard
         .as_mut()
-        .ok_or_else(|| "mpv player failed to initialize".to_string())?
-        .load_url(url)
+        .ok_or_else(|| "mpv player failed to initialize".to_string())?;
+    action(player)
 }
 
 fn with_current_mpv_player<F>(action: F) -> Result<(), String>
@@ -1182,40 +1206,11 @@ fn probe_rclone_bridge(project_dir: &Path) -> Probe {
         };
     };
 
-    let result: Result<String, String> = (|| unsafe {
-        type Status = unsafe extern "C" fn() -> *mut c_char;
-        type FreeString = unsafe extern "C" fn(*mut c_char);
-
-        let library = Library::new(&path).map_err(|error| error.to_string())?;
-        let status: Symbol<Status> = library
-            .get(b"MiraiRcloneBridgeStatus\0")
-            .map_err(|error| error.to_string())?;
-        let free_string: Symbol<FreeString> = library
-            .get(b"MiraiRcloneBridgeFreeString\0")
-            .map_err(|error| error.to_string())?;
-
-        let value = status();
-        if value.is_null() {
-            return Err("MiraiRcloneBridgeStatus returned null".to_string());
-        }
-        let raw = CStr::from_ptr(value).to_string_lossy().into_owned();
-        free_string(value);
-        Ok(rclone_bridge_detail(&raw))
-    })();
-
-    match result {
-        Ok(detail) => Probe {
-            ok: true,
-            label: "rclone bridge".to_string(),
-            path: Some(display_path(&path)),
-            detail,
-        },
-        Err(error) => Probe {
-            ok: false,
-            label: "rclone bridge".to_string(),
-            path: Some(display_path(&path)),
-            detail: error,
-        },
+    Probe {
+        ok: true,
+        label: "rclone bridge".to_string(),
+        path: Some(display_path(&path)),
+        detail: "found; loading is deferred until scan or playback".to_string(),
     }
 }
 
@@ -1320,37 +1315,6 @@ where
     action(runtime)
 }
 
-fn rclone_bridge_detail(raw: &str) -> String {
-    let parsed: serde_json::Value = match serde_json::from_str(raw) {
-        Ok(value) => value,
-        Err(_) => return raw.to_string(),
-    };
-    if let Some(error) = parsed.get("error").and_then(serde_json::Value::as_str) {
-        return error.to_string();
-    }
-    let rclone_version = parsed
-        .get("rclone_version")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("unknown rclone");
-    let bridge_version = parsed
-        .get("bridge_version")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("unknown bridge");
-    let go_version = parsed
-        .get("go_version")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("unknown Go");
-    let go_os = parsed
-        .get("go_os")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("unknown-os");
-    let go_arch = parsed
-        .get("go_arch")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("unknown-arch");
-    format!("{rclone_version}; bridge {bridge_version}; {go_version} {go_os}/{go_arch}")
-}
-
 fn find_rclone_bridge(project_dir: &Path) -> Option<PathBuf> {
     if let Ok(value) = env::var("MIRAICINEMA_RCLONE_BRIDGE_PATH") {
         let path = PathBuf::from(value);
@@ -1380,41 +1344,22 @@ fn find_rclone_bridge(project_dir: &Path) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-fn probe_command(name: &str, args: &[&str]) -> Probe {
+fn probe_command(name: &str) -> Probe {
     let path = find_command_path(name);
-    let executable = path
-        .as_ref()
-        .map(|path| display_path(path))
-        .unwrap_or_else(|| name.to_string());
-    let command_path = path.clone().unwrap_or_else(|| PathBuf::from(name));
-    let output = Command::new(&command_path).args(args).output();
-
-    match output {
-        Ok(output) if output.status.success() => {
-            let text = String::from_utf8_lossy(&output.stdout);
-            Probe {
-                ok: true,
-                label: name.to_string(),
-                path: Some(executable),
-                detail: first_non_empty_line(&text).unwrap_or_else(|| "available".to_string()),
-            }
+    if let Some(path) = path {
+        Probe {
+            ok: true,
+            label: name.to_string(),
+            path: Some(display_path(&path)),
+            detail: "found; not launched during startup".to_string(),
         }
-        Ok(output) => {
-            let text = String::from_utf8_lossy(&output.stderr);
-            Probe {
-                ok: false,
-                label: name.to_string(),
-                path: Some(executable),
-                detail: first_non_empty_line(&text)
-                    .unwrap_or_else(|| format!("exited with {}", output.status)),
-            }
-        }
-        Err(error) => Probe {
+    } else {
+        Probe {
             ok: false,
             label: name.to_string(),
-            path: path.map(|path| display_path(&path)),
-            detail: error.to_string(),
-        },
+            path: None,
+            detail: "not found in PATH".to_string(),
+        }
     }
 }
 
@@ -1448,13 +1393,6 @@ fn find_command_path(name: &str) -> Option<PathBuf> {
         }
     }
     None
-}
-
-fn first_non_empty_line(text: &str) -> Option<String> {
-    text.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(ToOwned::to_owned)
 }
 
 fn first_text<const N: usize>(values: [&str; N]) -> String {
@@ -1510,6 +1448,7 @@ pub fn run() {
             scan_videos,
             rclone_list,
             play_video,
+            prepare_playback,
             player_pause,
             player_seek,
             player_set_volume,
