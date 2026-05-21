@@ -1,4 +1,6 @@
 const tauriInvoke = window.__TAURI__?.core?.invoke;
+let playerActive = false;
+let surfaceSyncTimer = 0;
 
 const els = {
   subtitle: document.querySelector("#subtitle"),
@@ -19,6 +21,7 @@ const els = {
   videoList: document.querySelector("#videoList"),
   playerStatus: document.querySelector("#playerStatus"),
   playerTitle: document.querySelector("#playerTitle"),
+  videoSurface: document.querySelector("#videoSurface"),
   pauseBtn: document.querySelector("#pauseBtn"),
   resumeBtn: document.querySelector("#resumeBtn"),
   backBtn: document.querySelector("#backBtn"),
@@ -172,6 +175,41 @@ function setPlayerInfo(status, title) {
   }
 }
 
+function playerSurfaceBounds(visible) {
+  const rect = els.videoSurface.getBoundingClientRect();
+  const scale = window.devicePixelRatio || 1;
+  const inViewport =
+    rect.right > 0 &&
+    rect.bottom > 0 &&
+    rect.left < window.innerWidth &&
+    rect.top < window.innerHeight;
+  return {
+    x: rect.left * scale,
+    y: rect.top * scale,
+    width: rect.width * scale,
+    height: rect.height * scale,
+    visible: Boolean(visible && inViewport),
+  };
+}
+
+async function syncPlayerSurface(visible = playerActive) {
+  if (!tauriInvoke) {
+    return;
+  }
+  await tauriInvoke("set_player_surface", {
+    bounds: playerSurfaceBounds(visible),
+  });
+}
+
+function scheduleSurfaceSync() {
+  window.clearTimeout(surfaceSyncTimer);
+  surfaceSyncTimer = window.setTimeout(() => {
+    syncPlayerSurface().catch((error) => {
+      els.scanState.textContent = error.message || String(error);
+    });
+  }, 80);
+}
+
 function renderVideos(payload) {
   els.libraryMeta.textContent = `${payload.total} 个视频 · ${payload.database}`;
   els.videoList.innerHTML = "";
@@ -245,11 +283,16 @@ async function playVideo(id, button) {
   button.disabled = true;
   els.scanState.textContent = "正在打开播放器";
   try {
+    await syncPlayerSurface(true);
     const result = await tauriInvoke("play_video", { id });
+    playerActive = true;
     els.scanState.textContent = `正在播放：${result.title}`;
     setPlayerEnabled(true);
     setPlayerInfo("正在播放", result.title);
+    scheduleSurfaceSync();
   } catch (error) {
+    playerActive = false;
+    await syncPlayerSurface(false).catch(() => {});
     els.scanState.textContent = error.message || String(error);
     setPlayerInfo("播放失败", "");
   } finally {
@@ -300,8 +343,10 @@ async function stopPlayer() {
   }
   try {
     await tauriInvoke("player_stop");
+    playerActive = false;
     setPlayerEnabled(false);
     setPlayerInfo("未播放", "选择一个视频开始播放");
+    await syncPlayerSurface(false);
   } catch (error) {
     els.scanState.textContent = error.message || String(error);
   }
@@ -337,6 +382,8 @@ els.backBtn.addEventListener("click", () => seekPlayer(-30));
 els.forwardBtn.addEventListener("click", () => seekPlayer(30));
 els.stopBtn.addEventListener("click", stopPlayer);
 els.volumeSlider.addEventListener("change", setPlayerVolume);
+window.addEventListener("resize", scheduleSurfaceSync);
+window.addEventListener("scroll", scheduleSurfaceSync, true);
 refreshStatus();
 loadSettings().catch((error) => {
   els.scanState.textContent = error.message || String(error);
@@ -344,3 +391,4 @@ loadSettings().catch((error) => {
 loadVideos().catch((error) => {
   els.libraryMeta.textContent = error.message || String(error);
 });
+syncPlayerSurface(false).catch(() => {});

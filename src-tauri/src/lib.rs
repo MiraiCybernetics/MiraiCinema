@@ -12,6 +12,20 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(windows)]
+use windows::{
+    core::{w, PCWSTR},
+    Win32::{
+        Foundation::HWND,
+        System::LibraryLoader::GetModuleHandleW,
+        UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, MoveWindow, SetWindowPos, ShowWindow, HWND_TOP,
+            SWP_NOACTIVATE, SWP_NOOWNERZORDER, SW_HIDE, SW_SHOWNA, WINDOW_EX_STYLE, WS_CHILD,
+            WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_VISIBLE,
+        },
+    },
+};
+
 #[derive(Serialize)]
 struct Probe {
     ok: bool,
@@ -66,6 +80,16 @@ struct PlayResult {
 #[derive(Serialize)]
 struct PlayerCommandResult {
     status: String,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlayerSurfaceBounds {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    visible: bool,
 }
 
 #[derive(Deserialize)]
@@ -131,6 +155,8 @@ type MpvErrorString = unsafe extern "C" fn(c_int) -> *const c_char;
 
 static RCLONE_BRIDGE: OnceLock<Mutex<Option<RcloneBridgeRuntime>>> = OnceLock::new();
 static MPV_PLAYER: OnceLock<Mutex<Option<MpvPlayer>>> = OnceLock::new();
+#[cfg(windows)]
+static PLAYBACK_SURFACE: OnceLock<Mutex<Option<PlaybackSurface>>> = OnceLock::new();
 
 #[tauri::command]
 fn desktop_status() -> DesktopStatus {
@@ -414,9 +440,32 @@ fn player_stop() -> Result<PlayerCommandResult, String> {
         return Err("no active playback".to_string());
     }
     *guard = None;
+    hide_playback_surface()?;
     Ok(PlayerCommandResult {
         status: "stopped".to_string(),
     })
+}
+
+#[tauri::command]
+fn set_player_surface(
+    window: tauri::Window,
+    bounds: PlayerSurfaceBounds,
+) -> Result<PlayerCommandResult, String> {
+    #[cfg(windows)]
+    {
+        let parent = window.hwnd().map_err(|error| error.to_string())?.0 as isize;
+        set_playback_surface(parent, bounds)?;
+        Ok(PlayerCommandResult {
+            status: "surface_updated".to_string(),
+        })
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        let _ = bounds;
+        Err("embedded playback surface is only implemented on Windows".to_string())
+    }
 }
 
 fn open_database() -> Result<Connection, String> {
@@ -759,20 +808,162 @@ fn find_libmpv(project_dir: &Path) -> Option<PathBuf> {
     find_command_path("libmpv-2.dll")
 }
 
+#[cfg(windows)]
+struct PlaybackSurface {
+    hwnd: isize,
+    parent: isize,
+}
+
+#[cfg(windows)]
+impl Drop for PlaybackSurface {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(HWND(self.hwnd as *mut c_void));
+        }
+    }
+}
+
+#[cfg(windows)]
+fn set_playback_surface(parent: isize, bounds: PlayerSurfaceBounds) -> Result<(), String> {
+    let mut guard = PLAYBACK_SURFACE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .map_err(|_| "playback surface lock was poisoned".to_string())?;
+
+    if !bounds.visible && guard.is_none() {
+        return Ok(());
+    }
+
+    let recreate = guard
+        .as_ref()
+        .map(|surface| surface.parent != parent)
+        .unwrap_or(true);
+    if recreate {
+        *guard = None;
+        let hwnd = create_playback_surface(parent)?;
+        *guard = Some(PlaybackSurface { hwnd, parent });
+    }
+
+    let surface = guard
+        .as_ref()
+        .ok_or_else(|| "playback surface was not created".to_string())?;
+    move_playback_surface(surface.hwnd, bounds)
+}
+
+#[cfg(windows)]
+fn create_playback_surface(parent: isize) -> Result<isize, String> {
+    let parent_hwnd = HWND(parent as *mut c_void);
+    let instance = unsafe { GetModuleHandleW(PCWSTR::null()).map(Into::into).ok() };
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("STATIC"),
+            w!(""),
+            WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN | WS_VISIBLE,
+            0,
+            0,
+            16,
+            16,
+            Some(parent_hwnd),
+            None,
+            instance,
+            None,
+        )
+        .map_err(|error| error.to_string())?
+    };
+    Ok(hwnd.0 as isize)
+}
+
+#[cfg(windows)]
+fn move_playback_surface(hwnd: isize, bounds: PlayerSurfaceBounds) -> Result<(), String> {
+    let hwnd = HWND(hwnd as *mut c_void);
+    if !bounds.visible || bounds.width < 2.0 || bounds.height < 2.0 {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        return Ok(());
+    }
+
+    let x = clamp_window_i32(bounds.x);
+    let y = clamp_window_i32(bounds.y);
+    let width = clamp_window_i32(bounds.width).max(2);
+    let height = clamp_window_i32(bounds.height).max(2);
+    unsafe {
+        MoveWindow(hwnd, x, y, width, height, true).map_err(|error| error.to_string())?;
+        SetWindowPos(
+            hwnd,
+            Some(HWND_TOP),
+            x,
+            y,
+            width,
+            height,
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        )
+        .map_err(|error| error.to_string())?;
+        let _ = ShowWindow(hwnd, SW_SHOWNA);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn current_playback_surface_wid() -> Result<isize, String> {
+    let guard = PLAYBACK_SURFACE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .map_err(|_| "playback surface lock was poisoned".to_string())?;
+    guard
+        .as_ref()
+        .map(|surface| surface.hwnd)
+        .ok_or_else(|| "playback surface is not ready".to_string())
+}
+
+#[cfg(not(windows))]
+fn current_playback_surface_wid() -> Result<isize, String> {
+    Err("embedded playback surface is only implemented on Windows".to_string())
+}
+
+#[cfg(windows)]
+fn hide_playback_surface() -> Result<(), String> {
+    let guard = PLAYBACK_SURFACE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .map_err(|_| "playback surface lock was poisoned".to_string())?;
+    if let Some(surface) = guard.as_ref() {
+        unsafe {
+            let _ = ShowWindow(HWND(surface.hwnd as *mut c_void), SW_HIDE);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn hide_playback_surface() -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(windows)]
+fn clamp_window_i32(value: f64) -> i32 {
+    if !value.is_finite() {
+        return 0;
+    }
+    value.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32
+}
+
 fn play_url_with_mpv(url: &str) -> Result<(), String> {
     let path = find_libmpv(&project_dir())
         .ok_or_else(|| "libmpv-2.dll was not found for playback".to_string())?;
     let path = fs::canonicalize(&path).unwrap_or(path);
+    let wid = current_playback_surface_wid()?;
     let mut guard = MPV_PLAYER
         .get_or_init(|| Mutex::new(None))
         .lock()
         .map_err(|_| "mpv player lock was poisoned".to_string())?;
     let should_reload = guard
         .as_ref()
-        .map(|player| player.path != path)
+        .map(|player| player.path != path || player.wid != wid)
         .unwrap_or(true);
     if should_reload {
-        *guard = Some(MpvPlayer::new(path)?);
+        *guard = Some(MpvPlayer::new(path, wid)?);
     }
     guard
         .as_mut()
@@ -796,6 +987,7 @@ where
 
 struct MpvPlayer {
     path: PathBuf,
+    wid: isize,
     _library: Library,
     handle: *mut c_void,
     command: MpvCommand,
@@ -806,7 +998,7 @@ struct MpvPlayer {
 unsafe impl Send for MpvPlayer {}
 
 impl MpvPlayer {
-    fn new(path: PathBuf) -> Result<Self, String> {
+    fn new(path: PathBuf, wid: isize) -> Result<Self, String> {
         unsafe {
             let library = Library::new(&path).map_err(|error| error.to_string())?;
             let create = *library
@@ -832,9 +1024,11 @@ impl MpvPlayer {
             if handle.is_null() {
                 return Err("mpv_create returned null".to_string());
             }
+            let wid_value = wid.to_string();
             for (name, value) in [
                 ("terminal", "no"),
                 ("idle", "yes"),
+                ("wid", wid_value.as_str()),
                 ("force-window", "yes"),
                 ("input-default-bindings", "yes"),
                 ("input-vo-keyboard", "yes"),
@@ -855,6 +1049,7 @@ impl MpvPlayer {
             }
             Ok(Self {
                 path,
+                wid,
                 _library: library,
                 handle,
                 command,
@@ -1275,7 +1470,8 @@ pub fn run() {
             player_pause,
             player_seek,
             player_set_volume,
-            player_stop
+            player_stop,
+            set_player_surface
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

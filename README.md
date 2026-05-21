@@ -10,6 +10,7 @@ MiraiCinema is a Tauri desktop media library and player for cloud-hosted video f
 - `libmpv-2.dll` is loaded dynamically and its core initialization is validated at startup.
 - rclone is loaded through a Go `c-shared` bridge at `native/rclone-bridge`.
 - The desktop scan workflow uses the rclone bridge to list local/Google Drive remotes and updates SQLite directly.
+- On Windows, playback renders libmpv into a native child surface inside the Tauri window.
 
 ## Repository Layout
 

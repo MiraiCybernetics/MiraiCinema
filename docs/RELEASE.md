@@ -13,10 +13,11 @@ This is the first local Tauri desktop release of MiraiCinema.
 - Adds desktop settings and scanning that write scanned videos directly into SQLite.
 - Streams video through the rclone bridge with HTTP Range support.
 - Starts playback through the dynamically loaded libmpv client API.
+- Renders playback into a Windows native child surface inside the Tauri window.
 - Keeps the legacy Python implementation under `legacy/python/` for reference during migration.
 
 Known limitations:
 
-- Playback is controlled through libmpv, but the video surface is not embedded into the Tauri window yet.
+- Embedded video rendering is currently implemented for Windows only.
 - The portable release folder expects `libmpv-2.dll` next to `MiraiCinema.exe`.
 - The portable release folder expects `rclone_bridge.dll` next to `MiraiCinema.exe`.
