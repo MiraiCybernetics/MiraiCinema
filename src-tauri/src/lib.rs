@@ -25,11 +25,11 @@ use windows::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::{
-            CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, KillTimer, MoveWindow,
-            SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_WNDPROC, HWND_TOP,
-            SWP_NOACTIVATE, SWP_NOOWNERZORDER, SW_HIDE, SW_SHOWNA, WINDOW_EX_STYLE, WM_CONTEXTMENU,
-            WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
-            WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_VISIBLE,
+            CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, KillTimer, SetTimer,
+            SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_WNDPROC, HWND_TOP, SWP_NOACTIVATE,
+            SWP_NOCOPYBITS, SWP_NOOWNERZORDER, SWP_SHOWWINDOW, SW_HIDE, WINDOW_EX_STYLE,
+            WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN,
+            WM_RBUTTONUP, WM_TIMER, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
         },
     },
 };
@@ -3812,7 +3812,7 @@ fn create_playback_surface(parent: isize) -> Result<isize, String> {
             WINDOW_EX_STYLE::default(),
             w!("STATIC"),
             w!(""),
-            WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN | WS_VISIBLE,
+            WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
             0,
             0,
             16,
@@ -3975,7 +3975,6 @@ fn move_playback_surface(hwnd: isize, bounds: PlayerSurfaceBounds) -> Result<(),
     let width = clamp_window_i32(bounds.width).max(2);
     let height = clamp_window_i32(bounds.height).max(2);
     unsafe {
-        MoveWindow(hwnd, x, y, width, height, true).map_err(|error| error.to_string())?;
         SetWindowPos(
             hwnd,
             Some(HWND_TOP),
@@ -3983,10 +3982,9 @@ fn move_playback_surface(hwnd: isize, bounds: PlayerSurfaceBounds) -> Result<(),
             y,
             width,
             height,
-            SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOCOPYBITS | SWP_SHOWWINDOW,
         )
         .map_err(|error| error.to_string())?;
-        let _ = ShowWindow(hwnd, SW_SHOWNA);
     }
     Ok(())
 }

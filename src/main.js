@@ -3,6 +3,9 @@ let playerActive = false;
 let surfaceSyncFrame = 0;
 let surfaceTrackingTimer = 0;
 let lastSurfaceKey = "";
+let surfaceSyncSuspended = false;
+let surfaceSyncPending = false;
+let fullscreenSurfaceTimers = [];
 let playerStateTimer = 0;
 let progressDragging = false;
 let lastPlayerState = null;
@@ -664,6 +667,25 @@ async function syncPlayerSurface(visible = playerActive) {
   lastSurfaceKey = key;
 }
 
+function clearFullscreenSurfaceTimers() {
+  for (const timer of fullscreenSurfaceTimers) {
+    window.clearTimeout(timer);
+  }
+  fullscreenSurfaceTimers = [];
+}
+
+function scheduleStableSurfaceSync(delays = [0, 120, 320]) {
+  clearFullscreenSurfaceTimers();
+  for (const delay of delays) {
+    const timer = window.setTimeout(() => {
+      fullscreenSurfaceTimers = fullscreenSurfaceTimers.filter((item) => item !== timer);
+      lastSurfaceKey = "";
+      scheduleSurfaceSync();
+    }, delay);
+    fullscreenSurfaceTimers.push(timer);
+  }
+}
+
 async function preparePlaybackRuntime({ force = false } = {}) {
   if (!tauriInvoke) {
     return;
@@ -693,6 +715,10 @@ async function preparePlaybackRuntime({ force = false } = {}) {
 }
 
 function scheduleSurfaceSync() {
+  if (surfaceSyncSuspended) {
+    surfaceSyncPending = true;
+    return;
+  }
   if (surfaceSyncFrame) {
     return;
   }
@@ -1278,10 +1304,17 @@ function setPlayerFillWindow(enabled) {
   document.body.classList.toggle("player-window-fill", enabled);
   els.fillWindowBtn.textContent = enabled ? "退出铺满" : "铺满窗口";
   lastSurfaceKey = "";
-  window.setTimeout(scheduleSurfaceSync, 30);
+  if (!surfaceSyncSuspended) {
+    window.setTimeout(scheduleSurfaceSync, 30);
+  } else {
+    surfaceSyncPending = true;
+  }
 }
 
 async function setPlayerFullscreen(enabled) {
+  surfaceSyncSuspended = true;
+  surfaceSyncPending = false;
+  clearFullscreenSurfaceTimers();
   if (enabled) {
     setPlayerFillWindow(true);
   }
@@ -1294,12 +1327,18 @@ async function setPlayerFullscreen(enabled) {
       setPlayerFillWindow(false);
     }
     return;
+  } finally {
+    surfaceSyncSuspended = false;
   }
   if (!enabled) {
     setPlayerFillWindow(false);
   }
   els.fullscreenBtn.textContent = enabled ? "退出全屏" : "全屏";
-  window.setTimeout(scheduleSurfaceSync, 80);
+  if (surfaceSyncPending) {
+    lastSurfaceKey = "";
+  }
+  surfaceSyncPending = false;
+  scheduleStableSurfaceSync();
 }
 
 async function stopPlayer() {
@@ -1325,18 +1364,6 @@ async function stopPlayer() {
   } catch (error) {
     els.scanState.textContent = error.message || String(error);
   }
-}
-
-async function togglePlayerFullscreen() {
-  if (!playerActive) {
-    return;
-  }
-  if (document.fullscreenElement) {
-    await document.exitFullscreen();
-  } else {
-    await els.videoSurface.requestFullscreen();
-  }
-  scheduleSurfaceSync();
 }
 
 async function toggleWindowFullscreen() {
@@ -1451,7 +1478,7 @@ function handlePlayerKeydown(event) {
   } else if (key === "arrowdown") {
     changePlayerVolume(-5);
   } else if (key === "f") {
-    togglePlayerFullscreen().catch((error) => {
+    setPlayerFullscreen(!playerFullscreen).catch((error) => {
       els.scanState.textContent = errorMessage(error);
     });
   } else if (key === "m") {
