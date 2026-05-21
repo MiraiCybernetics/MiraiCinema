@@ -2905,13 +2905,13 @@ fn selection_from_llm_final_response(
         .get("confidence")
         .and_then(serde_json::Value::as_f64)
         .unwrap_or(0.0);
-    let accepted = selected.is_some() && confidence >= 0.35;
     TmdbSelection {
-        candidate: if accepted { selected.clone() } else { None },
+        candidate: selected.clone(),
         diagnostics: serde_json::json!({
             "method": "responses_tool_call",
             "raw": selection,
-            "accepted": accepted,
+            "accepted": selected.is_some(),
+            "confidence": confidence,
             "matched_candidate": selected.as_ref().map(slim_tmdb_candidate),
             "turns": turns,
             "candidate_count": candidates.len(),
