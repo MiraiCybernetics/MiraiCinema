@@ -23,20 +23,46 @@
         <section class="player-surface" aria-label="播放器">
           <div class="player-panel">
             <div id="videoSurface" class="video-surface"></div>
-            <div>
-              <p id="playerStatus" class="player-status">未播放</p>
-              <strong id="playerTitle">选择一个视频开始播放</strong>
-            </div>
-            <div class="player-controls">
-              <button id="pauseBtn" type="button" disabled>暂停</button>
-              <button id="resumeBtn" type="button" disabled>继续</button>
-              <button id="backBtn" type="button" disabled>-30s</button>
-              <button id="forwardBtn" type="button" disabled>+30s</button>
-              <button id="stopBtn" type="button" disabled>停止</button>
-              <label class="volume-control">
-                音量
-                <input id="volumeSlider" type="range" min="0" max="150" value="100" disabled />
-              </label>
+            <div class="player-side">
+              <div>
+                <p id="playerStatus" class="player-status">未播放</p>
+                <strong id="playerTitle">选择一个视频开始播放</strong>
+              </div>
+
+              <div class="player-progress">
+                <input id="progressSlider" type="range" min="0" max="1000" value="0" disabled />
+                <span id="playerTime">00:00 / 00:00</span>
+              </div>
+
+              <div class="player-controls">
+                <button id="pauseBtn" type="button" disabled>暂停</button>
+                <button id="resumeBtn" type="button" disabled>继续</button>
+                <button id="backBtn" type="button" disabled>-30s</button>
+                <button id="forwardBtn" type="button" disabled>+30s</button>
+                <button id="stopBtn" type="button" disabled>停止</button>
+                <button id="fillWindowBtn" type="button" disabled>铺满窗口</button>
+                <button id="fullscreenBtn" type="button" disabled>全屏</button>
+                <label class="volume-control">
+                  音量
+                  <input id="volumeSlider" type="range" min="0" max="150" value="100" disabled />
+                </label>
+              </div>
+
+              <div class="track-controls">
+                <label>
+                  音轨
+                  <select id="audioTrackSelect" disabled></select>
+                </label>
+                <label>
+                  字幕
+                  <select id="subtitleTrackSelect" disabled></select>
+                </label>
+              </div>
+
+              <div class="subtitle-loader">
+                <input id="subtitlePathInput" autocomplete="off" placeholder="本地字幕路径或字幕 URL" />
+                <button id="loadSubtitleBtn" type="button" disabled>加载字幕</button>
+              </div>
             </div>
           </div>
         </section>

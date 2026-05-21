@@ -3,6 +3,11 @@ let playerActive = false;
 let surfaceSyncFrame = 0;
 let surfaceTrackingTimer = 0;
 let lastSurfaceKey = "";
+let playerStateTimer = 0;
+let progressDragging = false;
+let lastPlayerState = null;
+let playerFillWindow = false;
+let playerFullscreen = false;
 let runtimePreparePending = false;
 let runtimePrepared = false;
 
@@ -44,7 +49,15 @@ const els = {
   backBtn: document.querySelector("#backBtn"),
   forwardBtn: document.querySelector("#forwardBtn"),
   stopBtn: document.querySelector("#stopBtn"),
+  fillWindowBtn: document.querySelector("#fillWindowBtn"),
+  fullscreenBtn: document.querySelector("#fullscreenBtn"),
+  progressSlider: document.querySelector("#progressSlider"),
+  playerTime: document.querySelector("#playerTime"),
   volumeSlider: document.querySelector("#volumeSlider"),
+  audioTrackSelect: document.querySelector("#audioTrackSelect"),
+  subtitleTrackSelect: document.querySelector("#subtitleTrackSelect"),
+  subtitlePathInput: document.querySelector("#subtitlePathInput"),
+  loadSubtitleBtn: document.querySelector("#loadSubtitleBtn"),
 };
 
 function setCard(card, probe) {
@@ -215,7 +228,13 @@ function setPlayerEnabled(enabled) {
     els.backBtn,
     els.forwardBtn,
     els.stopBtn,
+    els.fillWindowBtn,
+    els.fullscreenBtn,
+    els.progressSlider,
     els.volumeSlider,
+    els.audioTrackSelect,
+    els.subtitleTrackSelect,
+    els.loadSubtitleBtn,
   ]) {
     control.disabled = !enabled;
   }
@@ -226,6 +245,107 @@ function setPlayerInfo(status, title) {
   if (title) {
     els.playerTitle.textContent = title;
   }
+}
+
+function formatTime(seconds) {
+  seconds = Math.max(0, Number(seconds || 0));
+  const total = Math.floor(seconds);
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const rest = total % 60;
+  if (hours) {
+    return `${hours}:${String(minutes).padStart(2, "0")}:${String(rest).padStart(2, "0")}`;
+  }
+  return `${String(minutes).padStart(2, "0")}:${String(rest).padStart(2, "0")}`;
+}
+
+function updateProgressPreview() {
+  const duration = lastPlayerState?.duration || 0;
+  const position = duration ? (Number(els.progressSlider.value) / 1000) * duration : 0;
+  els.playerTime.textContent = `${formatTime(position)} / ${formatTime(duration)}`;
+}
+
+function trackKey(tracks, currentValue) {
+  return `${currentValue}|${tracks
+    .map((track) => `${track.id}:${track.label}:${track.selected}`)
+    .join("|")}`;
+}
+
+function renderTrackSelect(select, tracks, currentValue, defaults) {
+  const key = trackKey(tracks, currentValue);
+  if (select.dataset.trackKey !== key) {
+    select.innerHTML = "";
+    for (const item of defaults) {
+      const option = document.createElement("option");
+      option.value = item.value;
+      option.textContent = item.label;
+      select.appendChild(option);
+    }
+    for (const track of tracks) {
+      const option = document.createElement("option");
+      option.value = track.id;
+      option.textContent = track.label;
+      select.appendChild(option);
+    }
+    select.dataset.trackKey = key;
+  }
+  select.value = currentValue;
+  if (select.value !== currentValue && tracks.some((track) => track.selected)) {
+    select.value = tracks.find((track) => track.selected).id;
+  }
+}
+
+function resetPlayerStateUi() {
+  lastPlayerState = null;
+  els.progressSlider.value = 0;
+  els.playerTime.textContent = "00:00 / 00:00";
+  renderTrackSelect(els.audioTrackSelect, [], "auto", [
+    { value: "auto", label: "自动" },
+    { value: "no", label: "无音频" },
+  ]);
+  renderTrackSelect(els.subtitleTrackSelect, [], "no", [
+    { value: "no", label: "关闭" },
+    { value: "auto", label: "自动" },
+  ]);
+}
+
+function renderPlayerState(state) {
+  lastPlayerState = state;
+  const duration = Number(state.duration || 0);
+  const position = Number(state.position || 0);
+  els.progressSlider.disabled = !state.active || !duration;
+  if (!progressDragging) {
+    els.progressSlider.value = duration ? Math.round((position / duration) * 1000) : 0;
+    els.playerTime.textContent = `${formatTime(position)} / ${formatTime(duration)}`;
+  }
+  if (Number.isFinite(Number(state.volume))) {
+    els.volumeSlider.value = Math.round(Number(state.volume));
+  }
+  renderTrackSelect(els.audioTrackSelect, state.audioTracks || [], state.audioTrackId || "auto", [
+    { value: "auto", label: "自动" },
+    { value: "no", label: "无音频" },
+  ]);
+  renderTrackSelect(
+    els.subtitleTrackSelect,
+    state.subtitleTracks || [],
+    state.subtitleTrackId || "no",
+    [
+      { value: "no", label: "关闭" },
+      { value: "auto", label: "自动" },
+    ],
+  );
+  els.playerStatus.textContent = state.paused ? "已暂停" : "正在播放";
+}
+
+async function refreshPlayerState() {
+  if (!tauriInvoke || !playerActive) {
+    return;
+  }
+  const state = await tauriInvoke("player_state");
+  if (!state.active) {
+    return;
+  }
+  renderPlayerState(state);
 }
 
 function errorMessage(error) {
@@ -331,6 +451,28 @@ function stopSurfaceTracking() {
   }
   window.clearInterval(surfaceTrackingTimer);
   surfaceTrackingTimer = 0;
+}
+
+function startPlayerStatePolling() {
+  if (playerStateTimer) {
+    return;
+  }
+  refreshPlayerState().catch((error) => {
+    els.scanState.textContent = errorMessage(error);
+  });
+  playerStateTimer = window.setInterval(() => {
+    refreshPlayerState().catch((error) => {
+      els.scanState.textContent = errorMessage(error);
+    });
+  }, 1000);
+}
+
+function stopPlayerStatePolling() {
+  if (!playerStateTimer) {
+    return;
+  }
+  window.clearInterval(playerStateTimer);
+  playerStateTimer = 0;
 }
 
 function isTvVideo(video) {
@@ -723,10 +865,13 @@ async function playVideo(id, button) {
     els.scanState.textContent = `正在播放：${result.title}`;
     setPlayerEnabled(true);
     setPlayerInfo("正在播放", result.title);
+    startPlayerStatePolling();
     scheduleSurfaceSync();
   } catch (error) {
     playerActive = false;
     stopSurfaceTracking();
+    stopPlayerStatePolling();
+    resetPlayerStateUi();
     await syncPlayerSurface(false).catch(() => {});
     const message = errorMessage(error);
     els.scanState.textContent = message;
@@ -773,6 +918,102 @@ async function setPlayerVolume() {
   }
 }
 
+async function seekPlayerToProgress() {
+  if (!tauriInvoke || !lastPlayerState?.duration) {
+    progressDragging = false;
+    return;
+  }
+  const position = (Number(els.progressSlider.value) / 1000) * lastPlayerState.duration;
+  progressDragging = false;
+  try {
+    await tauriInvoke("player_seek_to", { position });
+    await refreshPlayerState();
+  } catch (error) {
+    els.scanState.textContent = errorMessage(error);
+  }
+}
+
+async function selectAudioTrack() {
+  if (!tauriInvoke) {
+    return;
+  }
+  try {
+    await tauriInvoke("player_select_audio", {
+      trackId: els.audioTrackSelect.value,
+    });
+    await refreshPlayerState();
+  } catch (error) {
+    els.scanState.textContent = errorMessage(error);
+  }
+}
+
+async function selectSubtitleTrack() {
+  if (!tauriInvoke) {
+    return;
+  }
+  try {
+    await tauriInvoke("player_select_subtitle", {
+      trackId: els.subtitleTrackSelect.value,
+    });
+    await refreshPlayerState();
+  } catch (error) {
+    els.scanState.textContent = errorMessage(error);
+  }
+}
+
+async function loadSubtitle() {
+  if (!tauriInvoke) {
+    return;
+  }
+  const path = els.subtitlePathInput.value.trim();
+  if (!path) {
+    els.scanState.textContent = "请输入字幕路径或 URL";
+    return;
+  }
+  els.loadSubtitleBtn.disabled = true;
+  try {
+    await tauriInvoke("player_load_subtitle", { path });
+    els.scanState.textContent = "字幕已加载";
+    await refreshPlayerState();
+  } catch (error) {
+    els.scanState.textContent = errorMessage(error);
+  } finally {
+    els.loadSubtitleBtn.disabled = !playerActive;
+  }
+}
+
+function setPlayerFillWindow(enabled) {
+  playerFillWindow = enabled;
+  document.body.classList.toggle("player-window-fill", enabled);
+  els.fillWindowBtn.textContent = enabled ? "退出铺满" : "铺满窗口";
+  lastSurfaceKey = "";
+  window.setTimeout(scheduleSurfaceSync, 30);
+}
+
+async function setPlayerFullscreen(enabled) {
+  playerFullscreen = enabled;
+  if (enabled) {
+    setPlayerFillWindow(true);
+  }
+  try {
+    const appWindow = window.__TAURI__?.window?.getCurrentWindow?.();
+    if (appWindow?.setFullscreen) {
+      await appWindow.setFullscreen(enabled);
+    } else if (enabled && document.documentElement.requestFullscreen) {
+      await document.documentElement.requestFullscreen();
+    } else if (!enabled && document.fullscreenElement) {
+      await document.exitFullscreen();
+    }
+  } catch (error) {
+    els.scanState.textContent = errorMessage(error);
+  }
+  if (!enabled) {
+    setPlayerFillWindow(false);
+  }
+  els.fullscreenBtn.textContent = enabled ? "退出全屏" : "全屏";
+  window.setTimeout(scheduleSurfaceSync, 80);
+}
+
 async function stopPlayer() {
   if (!tauriInvoke) {
     return;
@@ -782,6 +1023,13 @@ async function stopPlayer() {
     playerActive = false;
     runtimePrepared = false;
     stopSurfaceTracking();
+    stopPlayerStatePolling();
+    resetPlayerStateUi();
+    if (playerFullscreen) {
+      await setPlayerFullscreen(false);
+    } else if (playerFillWindow) {
+      setPlayerFillWindow(false);
+    }
     setPlayerEnabled(false);
     setPlayerInfo("未播放", "选择一个视频开始播放");
     await syncPlayerSurface(false);
@@ -823,6 +1071,29 @@ els.backBtn.addEventListener("click", () => seekPlayer(-30));
 els.forwardBtn.addEventListener("click", () => seekPlayer(30));
 els.stopBtn.addEventListener("click", stopPlayer);
 els.volumeSlider.addEventListener("change", setPlayerVolume);
+els.progressSlider.addEventListener("input", () => {
+  progressDragging = true;
+  updateProgressPreview();
+});
+els.progressSlider.addEventListener("change", seekPlayerToProgress);
+els.audioTrackSelect.addEventListener("change", selectAudioTrack);
+els.subtitleTrackSelect.addEventListener("change", selectSubtitleTrack);
+els.loadSubtitleBtn.addEventListener("click", loadSubtitle);
+els.fillWindowBtn.addEventListener("click", () => {
+  setPlayerFillWindow(!playerFillWindow);
+});
+els.fullscreenBtn.addEventListener("click", () => {
+  setPlayerFullscreen(!playerFullscreen);
+});
+document.addEventListener("fullscreenchange", () => {
+  if (!document.fullscreenElement && playerFullscreen) {
+    playerFullscreen = false;
+    els.fullscreenBtn.textContent = "全屏";
+    if (playerFillWindow) {
+      setPlayerFillWindow(false);
+    }
+  }
+});
 window.addEventListener("resize", scheduleSurfaceSync);
 window.addEventListener("scroll", scheduleSurfaceSync, true);
 document.addEventListener("scroll", scheduleSurfaceSync, true);
@@ -840,3 +1111,4 @@ window.setTimeout(refreshStatus, 160);
 window.setTimeout(() => {
   preparePlaybackRuntime().catch(() => {});
 }, 1200);
+resetPlayerStateUi();

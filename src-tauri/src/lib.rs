@@ -92,6 +92,34 @@ struct PlayerCommandResult {
     status: String,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlayerState {
+    active: bool,
+    position: f64,
+    duration: f64,
+    percent: f64,
+    paused: bool,
+    volume: f64,
+    audio_track_id: String,
+    subtitle_track_id: String,
+    audio_tracks: Vec<PlayerTrack>,
+    subtitle_tracks: Vec<PlayerTrack>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlayerTrack {
+    id: String,
+    kind: String,
+    label: String,
+    lang: String,
+    title: String,
+    codec: String,
+    selected: bool,
+    external: bool,
+}
+
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PlayerSurfaceBounds {
@@ -175,6 +203,8 @@ type MpvInitialize = unsafe extern "C" fn(*mut c_void) -> c_int;
 type MpvTerminateDestroy = unsafe extern "C" fn(*mut c_void);
 type MpvSetOptionString = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int;
 type MpvCommand = unsafe extern "C" fn(*mut c_void, *const *const c_char) -> c_int;
+type MpvGetPropertyString = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char;
+type MpvFree = unsafe extern "C" fn(*mut c_void);
 type MpvErrorString = unsafe extern "C" fn(c_int) -> *const c_char;
 
 static RCLONE_BRIDGE: OnceLock<Mutex<Option<RcloneBridgeRuntime>>> = OnceLock::new();
@@ -516,6 +546,62 @@ fn player_set_volume(volume: f64) -> Result<PlayerCommandResult, String> {
     Ok(PlayerCommandResult {
         status: "volume_changed".to_string(),
     })
+}
+
+#[tauri::command]
+fn player_seek_to(position: f64) -> Result<PlayerCommandResult, String> {
+    if !position.is_finite() {
+        return Err("seek position must be finite".to_string());
+    }
+    let position = format!("{:.3}", position.max(0.0));
+    with_current_mpv_player(|player| {
+        player.run_command(&["seek", position.as_str(), "absolute+exact"])
+    })?;
+    Ok(PlayerCommandResult {
+        status: "seeked".to_string(),
+    })
+}
+
+#[tauri::command]
+fn player_select_audio(track_id: String) -> Result<PlayerCommandResult, String> {
+    let track_id = clean_track_selector(&track_id)?;
+    with_current_mpv_player(|player| player.run_command(&["set", "aid", track_id.as_str()]))?;
+    Ok(PlayerCommandResult {
+        status: "audio_changed".to_string(),
+    })
+}
+
+#[tauri::command]
+fn player_select_subtitle(track_id: String) -> Result<PlayerCommandResult, String> {
+    let track_id = clean_track_selector(&track_id)?;
+    with_current_mpv_player(|player| player.run_command(&["set", "sid", track_id.as_str()]))?;
+    Ok(PlayerCommandResult {
+        status: "subtitle_changed".to_string(),
+    })
+}
+
+#[tauri::command]
+fn player_load_subtitle(path: String) -> Result<PlayerCommandResult, String> {
+    let path = path.trim();
+    if path.is_empty() {
+        return Err("subtitle path is required".to_string());
+    }
+    with_current_mpv_player(|player| player.run_command(&["sub-add", path, "select"]))?;
+    Ok(PlayerCommandResult {
+        status: "subtitle_loaded".to_string(),
+    })
+}
+
+#[tauri::command]
+fn player_state() -> Result<PlayerState, String> {
+    let mut guard = MPV_PLAYER
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .map_err(|_| "mpv player lock was poisoned".to_string())?;
+    let Some(player) = guard.as_mut() else {
+        return Ok(PlayerState::inactive());
+    };
+    player.state()
 }
 
 #[tauri::command]
@@ -1116,12 +1202,31 @@ where
     action(player)
 }
 
+impl PlayerState {
+    fn inactive() -> Self {
+        Self {
+            active: false,
+            position: 0.0,
+            duration: 0.0,
+            percent: 0.0,
+            paused: false,
+            volume: 100.0,
+            audio_track_id: "auto".to_string(),
+            subtitle_track_id: "no".to_string(),
+            audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
+        }
+    }
+}
+
 struct MpvPlayer {
     path: PathBuf,
     wid: isize,
     _library: Library,
     handle: *mut c_void,
     command: MpvCommand,
+    get_property_string: MpvGetPropertyString,
+    free: MpvFree,
     terminate_destroy: MpvTerminateDestroy,
     error_string: MpvErrorString,
 }
@@ -1147,6 +1252,12 @@ impl MpvPlayer {
             let command = *library
                 .get::<MpvCommand>(b"mpv_command\0")
                 .map_err(|error| error.to_string())?;
+            let get_property_string = *library
+                .get::<MpvGetPropertyString>(b"mpv_get_property_string\0")
+                .map_err(|error| error.to_string())?;
+            let free = *library
+                .get::<MpvFree>(b"mpv_free\0")
+                .map_err(|error| error.to_string())?;
             let error_string = *library
                 .get::<MpvErrorString>(b"mpv_error_string\0")
                 .map_err(|error| error.to_string())?;
@@ -1163,6 +1274,10 @@ impl MpvPlayer {
                 ("force-window", "yes"),
                 ("input-default-bindings", "yes"),
                 ("input-vo-keyboard", "yes"),
+                ("keepaspect", "yes"),
+                ("video-unscaled", "no"),
+                ("panscan", "0"),
+                ("sub-auto", "fuzzy"),
                 ("osc", "yes"),
             ] {
                 if let Err(error) =
@@ -1184,6 +1299,8 @@ impl MpvPlayer {
                 _library: library,
                 handle,
                 command,
+                get_property_string,
+                free,
                 terminate_destroy,
                 error_string,
             })
@@ -1213,6 +1330,124 @@ impl MpvPlayer {
         } else {
             Ok(())
         }
+    }
+
+    fn state(&mut self) -> Result<PlayerState, String> {
+        let position = self.property_f64("time-pos").unwrap_or(0.0).max(0.0);
+        let duration = self.property_f64("duration").unwrap_or(0.0).max(0.0);
+        let percent = if duration > 0.0 {
+            (position / duration * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let paused = self.property_bool("pause").unwrap_or(false);
+        let volume = self.property_f64("volume").unwrap_or(100.0);
+        let audio_track_id = self
+            .property_string("aid")?
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "auto".to_string());
+        let subtitle_track_id = self
+            .property_string("sid")?
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "no".to_string());
+        let tracks = self.tracks()?;
+        let audio_tracks = tracks
+            .iter()
+            .filter(|track| track.kind == "audio")
+            .cloned()
+            .collect();
+        let subtitle_tracks = tracks
+            .into_iter()
+            .filter(|track| track.kind == "sub")
+            .collect();
+        Ok(PlayerState {
+            active: true,
+            position,
+            duration,
+            percent,
+            paused,
+            volume,
+            audio_track_id,
+            subtitle_track_id,
+            audio_tracks,
+            subtitle_tracks,
+        })
+    }
+
+    fn tracks(&self) -> Result<Vec<PlayerTrack>, String> {
+        let count = self
+            .property_string("track-list/count")?
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut tracks = Vec::new();
+        for index in 0..count {
+            let kind = self
+                .property_string(&format!("track-list/{index}/type"))?
+                .unwrap_or_default();
+            if kind != "audio" && kind != "sub" {
+                continue;
+            }
+            let id = self
+                .property_string(&format!("track-list/{index}/id"))?
+                .unwrap_or_default();
+            if id.is_empty() {
+                continue;
+            }
+            let lang = self
+                .property_string(&format!("track-list/{index}/lang"))?
+                .unwrap_or_default();
+            let title = self
+                .property_string(&format!("track-list/{index}/title"))?
+                .unwrap_or_default();
+            let codec = self
+                .property_string(&format!("track-list/{index}/codec"))?
+                .unwrap_or_default();
+            let external = self
+                .property_bool(&format!("track-list/{index}/external"))
+                .unwrap_or(false);
+            let selected = self
+                .property_bool(&format!("track-list/{index}/selected"))
+                .unwrap_or(false);
+            tracks.push(PlayerTrack {
+                id,
+                kind,
+                label: track_label(index, &lang, &title, &codec, external),
+                lang,
+                title,
+                codec,
+                selected,
+                external,
+            });
+        }
+        Ok(tracks)
+    }
+
+    fn property_f64(&self, name: &str) -> Option<f64> {
+        self.property_string(name)
+            .ok()
+            .flatten()
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|value| value.is_finite())
+    }
+
+    fn property_bool(&self, name: &str) -> Option<bool> {
+        self.property_string(name)
+            .ok()
+            .flatten()
+            .map(|value| matches!(value.as_str(), "yes" | "true" | "1"))
+    }
+
+    fn property_string(&self, name: &str) -> Result<Option<String>, String> {
+        let name = CString::new(name).map_err(|error| error.to_string())?;
+        let value = unsafe { (self.get_property_string)(self.handle, name.as_ptr()) };
+        if value.is_null() {
+            return Ok(None);
+        }
+        let text = unsafe { CStr::from_ptr(value).to_string_lossy().into_owned() };
+        unsafe {
+            (self.free)(value as *mut c_void);
+        }
+        Ok(Some(text))
     }
 
     fn error_text(&self, code: c_int) -> String {
@@ -1468,6 +1703,36 @@ fn first_text<const N: usize>(values: [&str; N]) -> String {
         .to_string()
 }
 
+fn clean_track_selector(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err("track id is required".to_string());
+    }
+    CString::new(value).map_err(|error| error.to_string())?;
+    Ok(value.to_string())
+}
+
+fn track_label(index: usize, lang: &str, title: &str, codec: &str, external: bool) -> String {
+    let mut parts = Vec::new();
+    if !lang.trim().is_empty() {
+        parts.push(lang.trim().to_string());
+    }
+    if !title.trim().is_empty() {
+        parts.push(title.trim().to_string());
+    }
+    if !codec.trim().is_empty() {
+        parts.push(codec.trim().to_string());
+    }
+    if external {
+        parts.push("external".to_string());
+    }
+    if parts.is_empty() {
+        format!("Track {}", index + 1)
+    } else {
+        format!("Track {} - {}", index + 1, parts.join(" / "))
+    }
+}
+
 fn encode_query_component(value: &str) -> String {
     let mut encoded = String::with_capacity(value.len());
     for byte in value.as_bytes() {
@@ -1562,7 +1827,12 @@ pub fn run() {
             prepare_playback,
             player_pause,
             player_seek,
+            player_seek_to,
             player_set_volume,
+            player_select_audio,
+            player_select_subtitle,
+            player_load_subtitle,
+            player_state,
             player_stop,
             set_player_surface
         ])
