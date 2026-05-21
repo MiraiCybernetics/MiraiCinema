@@ -252,6 +252,10 @@ function formatBytes(value) {
   return `${size.toFixed(unit ? 1 : 0)} ${units[unit]}`;
 }
 
+function formatRate(value) {
+  return `${formatBytes(value)}/s`;
+}
+
 function setPlayerEnabled(enabled) {
   for (const control of [
     els.pauseBtn,
@@ -365,7 +369,8 @@ function renderPlayerState(state) {
       { value: "auto", label: "自动" },
     ],
   );
-  els.playerStatus.textContent = state.paused ? "已暂停" : "正在播放";
+  const status = state.paused ? "已暂停" : "正在播放";
+  els.playerStatus.textContent = `${status} · rclone缓存 ${formatRate(state.rcloneSpeedBps)}`;
 }
 
 async function refreshPlayerState() {

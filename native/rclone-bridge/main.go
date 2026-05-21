@@ -63,6 +63,15 @@ type streamResponse struct {
 	RemotePath string `json:"remote_path"`
 }
 
+type transferStatsResponse struct {
+	Active     bool    `json:"active"`
+	RemotePath string  `json:"remotePath"`
+	Bytes      int64   `json:"bytes"`
+	SpeedBps   float64 `json:"speedBps"`
+	AverageBps float64 `json:"averageBps"`
+	UpdatedAt  string  `json:"updatedAt"`
+}
+
 type streamServer struct {
 	configPath string
 	remotePath string
@@ -70,11 +79,28 @@ type streamServer struct {
 	server     *http.Server
 }
 
+type transferStatsState struct {
+	sync.Mutex
+	active      int
+	remotePath  string
+	startedAt   time.Time
+	updatedAt   time.Time
+	bytes       int64
+	windowBytes int64
+	windowStart time.Time
+	speedBps    float64
+}
+
+type trackedReadCloser struct {
+	io.ReadCloser
+}
+
 var errLimitReached = errors.New("list limit reached")
 var serverState struct {
 	sync.Mutex
 	current *streamServer
 }
+var transferStats transferStatsState
 
 // ProxyFromEnvironment caches env values; reset lets proxy changes apply without restart.
 //
@@ -224,7 +250,13 @@ func MiraiRcloneResetJson() *C.char {
 
 	resetHTTPProxyConfig()
 	fshttp.ResetTransport()
+	transferStats.reset()
 	return jsonString(map[string]string{"status": "reset"})
+}
+
+//export MiraiRcloneTransferStatsJson
+func MiraiRcloneTransferStatsJson() *C.char {
+	return jsonString(transferStats.snapshot())
 }
 
 //export MiraiRcloneBridgeFreeString
@@ -275,13 +307,6 @@ func serveObject(ctx context.Context, fsys fs.Fs, w http.ResponseWriter, r *http
 		status = http.StatusPartialContent
 	}
 
-	reader, err := object.Open(ctx, options...)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
-	}
-	defer reader.Close()
-
 	contentLength := size
 	if status == http.StatusPartialContent {
 		contentLength = end - start + 1
@@ -290,11 +315,133 @@ func serveObject(ctx context.Context, fsys fs.Fs, w http.ResponseWriter, r *http
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Content-Length", fmt.Sprintf("%d", contentLength))
 	w.Header().Set("Content-Type", contentType(remote))
-	w.WriteHeader(status)
 	if r.Method == http.MethodHead {
+		w.WriteHeader(status)
 		return
 	}
+
+	reader, err := object.Open(ctx, options...)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	transferStats.begin(remote)
+	reader = trackedReadCloser{ReadCloser: reader}
+	defer reader.Close()
+
+	w.WriteHeader(status)
 	_, _ = io.Copy(w, reader)
+}
+
+func (reader trackedReadCloser) Read(buffer []byte) (int, error) {
+	n, err := reader.ReadCloser.Read(buffer)
+	transferStats.add(n)
+	return n, err
+}
+
+func (reader trackedReadCloser) Close() error {
+	transferStats.end()
+	return reader.ReadCloser.Close()
+}
+
+func (stats *transferStatsState) begin(remote string) {
+	now := time.Now()
+	stats.Lock()
+	if stats.active == 0 {
+		stats.startedAt = now
+		stats.bytes = 0
+		stats.windowBytes = 0
+		stats.windowStart = now
+		stats.speedBps = 0
+	}
+	stats.active++
+	stats.remotePath = remote
+	stats.updatedAt = now
+	stats.Unlock()
+}
+
+func (stats *transferStatsState) add(bytes int) {
+	if bytes <= 0 {
+		return
+	}
+	now := time.Now()
+	stats.Lock()
+	if stats.windowStart.IsZero() {
+		stats.windowStart = now
+	}
+	stats.bytes += int64(bytes)
+	stats.windowBytes += int64(bytes)
+	stats.updatedAt = now
+	if elapsed := now.Sub(stats.windowStart); elapsed >= time.Second {
+		stats.speedBps = float64(stats.windowBytes) / elapsed.Seconds()
+		stats.windowBytes = 0
+		stats.windowStart = now
+	}
+	stats.Unlock()
+}
+
+func (stats *transferStatsState) end() {
+	stats.Lock()
+	if stats.active > 0 {
+		stats.active--
+	}
+	if stats.active == 0 {
+		stats.speedBps = 0
+		stats.windowBytes = 0
+		stats.windowStart = time.Now()
+	}
+	stats.Unlock()
+}
+
+func (stats *transferStatsState) reset() {
+	stats.Lock()
+	stats.active = 0
+	stats.remotePath = ""
+	stats.startedAt = time.Time{}
+	stats.updatedAt = time.Time{}
+	stats.bytes = 0
+	stats.windowBytes = 0
+	stats.windowStart = time.Time{}
+	stats.speedBps = 0
+	stats.Unlock()
+}
+
+func (stats *transferStatsState) snapshot() transferStatsResponse {
+	now := time.Now()
+	stats.Lock()
+	defer stats.Unlock()
+
+	speed := stats.speedBps
+	if stats.active > 0 {
+		if elapsed := now.Sub(stats.windowStart); stats.windowBytes > 0 && elapsed > 0 {
+			speed = float64(stats.windowBytes) / elapsed.Seconds()
+		}
+		if now.Sub(stats.updatedAt) > 2*time.Second {
+			speed = 0
+		}
+	} else {
+		speed = 0
+	}
+
+	average := 0.0
+	if !stats.startedAt.IsZero() {
+		if elapsed := now.Sub(stats.startedAt); elapsed > 0 {
+			average = float64(stats.bytes) / elapsed.Seconds()
+		}
+	}
+
+	updatedAt := ""
+	if !stats.updatedAt.IsZero() {
+		updatedAt = stats.updatedAt.UTC().Format(time.RFC3339Nano)
+	}
+	return transferStatsResponse{
+		Active:     stats.active > 0,
+		RemotePath: stats.remotePath,
+		Bytes:      stats.bytes,
+		SpeedBps:   speed,
+		AverageBps: average,
+		UpdatedAt:  updatedAt,
+	}
 }
 
 func contentType(remote string) string {

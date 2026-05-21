@@ -107,6 +107,11 @@ struct PlayerState {
     subtitle_track_id: String,
     audio_tracks: Vec<PlayerTrack>,
     subtitle_tracks: Vec<PlayerTrack>,
+    rclone_active: bool,
+    rclone_remote_path: String,
+    rclone_speed_bps: f64,
+    rclone_average_bps: f64,
+    rclone_bytes: i64,
 }
 
 #[derive(Clone, Serialize)]
@@ -152,6 +157,16 @@ struct RcloneListItem {
     remote: String,
     size: i64,
     mod_time: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RcloneTransferStats {
+    active: bool,
+    remote_path: String,
+    bytes: i64,
+    speed_bps: f64,
+    average_bps: f64,
 }
 
 #[derive(Serialize)]
@@ -202,6 +217,7 @@ const DEFAULT_VFS_CACHE_DIR: &str = "vfs-cache";
 type BridgeListJson = unsafe extern "C" fn(*const c_char, *const c_char, c_int) -> *mut c_char;
 type BridgeStartStreamServer = unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_char;
 type BridgeResetJson = unsafe extern "C" fn() -> *mut c_char;
+type BridgeTransferStatsJson = unsafe extern "C" fn() -> *mut c_char;
 type BridgeFreeString = unsafe extern "C" fn(*mut c_char);
 
 type MpvCreate = unsafe extern "C" fn() -> *mut c_void;
@@ -633,14 +649,18 @@ fn player_load_subtitle(path: String) -> Result<PlayerCommandResult, String> {
 
 #[tauri::command]
 fn player_state() -> Result<PlayerState, String> {
-    let mut guard = MPV_PLAYER
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .map_err(|_| "mpv player lock was poisoned".to_string())?;
-    let Some(player) = guard.as_mut() else {
-        return Ok(PlayerState::inactive());
+    let mut state = {
+        let mut guard = MPV_PLAYER
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .map_err(|_| "mpv player lock was poisoned".to_string())?;
+        let Some(player) = guard.as_mut() else {
+            return Ok(PlayerState::inactive());
+        };
+        player.state()?
     };
-    player.state()
+    apply_rclone_transfer_stats(&mut state);
+    Ok(state)
 }
 
 #[tauri::command]
@@ -1477,6 +1497,11 @@ impl PlayerState {
             subtitle_track_id: "no".to_string(),
             audio_tracks: Vec::new(),
             subtitle_tracks: Vec::new(),
+            rclone_active: false,
+            rclone_remote_path: String::new(),
+            rclone_speed_bps: 0.0,
+            rclone_average_bps: 0.0,
+            rclone_bytes: 0,
         }
     }
 }
@@ -1633,6 +1658,11 @@ impl MpvPlayer {
             subtitle_track_id,
             audio_tracks,
             subtitle_tracks,
+            rclone_active: false,
+            rclone_remote_path: String::new(),
+            rclone_speed_bps: 0.0,
+            rclone_average_bps: 0.0,
+            rclone_bytes: 0,
         })
     }
 
@@ -1800,6 +1830,35 @@ fn call_rclone_reset(bridge_path: &Path) -> Result<String, String> {
     with_rclone_bridge(bridge_path, |bridge| unsafe { bridge.call_reset() })
 }
 
+fn call_rclone_transfer_stats(bridge_path: &Path) -> Result<String, String> {
+    with_rclone_bridge(bridge_path, |bridge| unsafe {
+        bridge.call_transfer_stats()
+    })
+}
+
+fn apply_rclone_transfer_stats(state: &mut PlayerState) {
+    let Ok(stats) = current_rclone_transfer_stats() else {
+        return;
+    };
+    state.rclone_active = stats.active;
+    state.rclone_remote_path = stats.remote_path;
+    state.rclone_speed_bps = stats.speed_bps.max(0.0);
+    state.rclone_average_bps = stats.average_bps.max(0.0);
+    state.rclone_bytes = stats.bytes.max(0);
+}
+
+fn current_rclone_transfer_stats() -> Result<RcloneTransferStats, String> {
+    let bridge_path = find_rclone_bridge(&project_dir()).ok_or_else(|| {
+        "rclone_bridge.dll was not found. Run scripts/build-rclone-bridge.ps1.".to_string()
+    })?;
+    let raw = call_rclone_transfer_stats(&bridge_path)?;
+    let value: serde_json::Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+    if let Some(error) = value.get("error").and_then(serde_json::Value::as_str) {
+        return Err(error.to_string());
+    }
+    serde_json::from_value(value).map_err(|error| error.to_string())
+}
+
 fn reset_external_network_runtime() -> Result<(), String> {
     reset_rclone_bridge_runtime()
 }
@@ -1822,6 +1881,7 @@ struct RcloneBridgeRuntime {
     list_json: BridgeListJson,
     start_stream_server: BridgeStartStreamServer,
     reset_json: BridgeResetJson,
+    transfer_stats_json: BridgeTransferStatsJson,
     free_string: BridgeFreeString,
 }
 
@@ -1839,6 +1899,9 @@ impl RcloneBridgeRuntime {
         let reset_json = *library
             .get::<BridgeResetJson>(b"MiraiRcloneResetJson\0")
             .map_err(|error| error.to_string())?;
+        let transfer_stats_json = *library
+            .get::<BridgeTransferStatsJson>(b"MiraiRcloneTransferStatsJson\0")
+            .map_err(|error| error.to_string())?;
         let free_string = *library
             .get::<BridgeFreeString>(b"MiraiRcloneBridgeFreeString\0")
             .map_err(|error| error.to_string())?;
@@ -1848,6 +1911,7 @@ impl RcloneBridgeRuntime {
             list_json,
             start_stream_server,
             reset_json,
+            transfer_stats_json,
             free_string,
         })
     }
@@ -1871,6 +1935,10 @@ impl RcloneBridgeRuntime {
 
     unsafe fn call_reset(&self) -> Result<String, String> {
         self.call_string((self.reset_json)())
+    }
+
+    unsafe fn call_transfer_stats(&self) -> Result<String, String> {
+        self.call_string((self.transfer_stats_json)())
     }
 
     unsafe fn call_string(&self, value: *mut c_char) -> Result<String, String> {
