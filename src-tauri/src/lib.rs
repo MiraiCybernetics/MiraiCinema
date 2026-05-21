@@ -65,6 +65,7 @@ struct AppSettings {
     tmdb_api_key: String,
     tmdb_language: String,
     metadata_workers: String,
+    system_proxy_enabled: String,
     vfs_cache_dir: String,
     vfs_cache_max_size: String,
     vfs_cache_max_age: String,
@@ -189,6 +190,7 @@ const SETTING_KEYS: &[&str] = &[
     "tmdb_api_key",
     "tmdb_language",
     "metadata_workers",
+    "system_proxy_enabled",
     "vfs_cache_dir",
     "vfs_cache_max_size",
     "vfs_cache_max_age",
@@ -256,6 +258,7 @@ fn get_settings() -> Result<AppSettings, String> {
 fn save_settings(settings: AppSettings) -> Result<AppSettings, String> {
     let conn = open_database()?;
     save_settings_to_db(&conn, &settings).map_err(|error| error.to_string())?;
+    apply_external_proxy_settings(&settings);
     Ok(settings)
 }
 
@@ -385,6 +388,7 @@ async fn scan_videos(settings: AppSettings) -> Result<ScanResult, String> {
 fn scan_videos_blocking(settings: AppSettings) -> Result<ScanResult, String> {
     let conn = open_database()?;
     save_settings_to_db(&conn, &settings).map_err(|error| error.to_string())?;
+    apply_external_proxy_settings(&settings);
     let bridge_path = find_rclone_bridge(&project_dir()).ok_or_else(|| {
         "rclone_bridge.dll was not found. Run scripts/build-rclone-bridge.ps1.".to_string()
     })?;
@@ -425,6 +429,7 @@ fn rclone_list_blocking(
     remote_path: String,
     limit: Option<i32>,
 ) -> Result<serde_json::Value, String> {
+    apply_saved_external_proxy_settings();
     let project_dir = project_dir();
     let bridge_path = find_rclone_bridge(&project_dir).ok_or_else(|| {
         "rclone_bridge.dll was not found. Run scripts/build-rclone-bridge.ps1.".to_string()
@@ -454,6 +459,7 @@ async fn play_video(id: i64) -> Result<PlayResult, String> {
 fn play_video_blocking(id: i64) -> Result<PlayResult, String> {
     let conn = open_database()?;
     let settings = load_settings(&conn).map_err(|error| error.to_string())?;
+    apply_external_proxy_settings(&settings);
     if settings.remote_path.trim().is_empty() {
         return Err("remote path is required before playback".to_string());
     }
@@ -482,6 +488,7 @@ async fn prepare_playback() -> Result<PlayerCommandResult, String> {
 fn prepare_playback_blocking() -> Result<PlayerCommandResult, String> {
     let conn = open_database()?;
     let settings = load_settings(&conn).map_err(|error| error.to_string())?;
+    apply_external_proxy_settings(&settings);
     if !settings.remote_path.trim().is_empty() {
         start_stream_server(&settings)?;
     }
@@ -785,6 +792,7 @@ fn load_settings(conn: &Connection) -> rusqlite::Result<AppSettings> {
         tmdb_api_key: setting_with_default(conn, "tmdb_api_key")?,
         tmdb_language: setting_with_default(conn, "tmdb_language")?,
         metadata_workers: setting_with_default(conn, "metadata_workers")?,
+        system_proxy_enabled: setting_with_default(conn, "system_proxy_enabled")?,
         vfs_cache_dir: setting_with_default(conn, "vfs_cache_dir")?,
         vfs_cache_max_size: setting_with_default(conn, "vfs_cache_max_size")?,
         vfs_cache_max_age: setting_with_default(conn, "vfs_cache_max_age")?,
@@ -802,6 +810,7 @@ fn default_setting_value(key: &str) -> String {
         "llm_rpm" => "60",
         "tmdb_language" => "zh-CN",
         "metadata_workers" => "16",
+        "system_proxy_enabled" => "0",
         "vfs_cache_dir" => return display_path(&runtime_data_dir().join("vfs-cache")),
         "vfs_cache_max_size" => "10G",
         "vfs_cache_max_age" => "2h",
@@ -831,6 +840,7 @@ fn save_settings_to_db(conn: &Connection, settings: &AppSettings) -> rusqlite::R
         ("tmdb_api_key", settings.tmdb_api_key.trim()),
         ("tmdb_language", settings.tmdb_language.trim()),
         ("metadata_workers", settings.metadata_workers.trim()),
+        ("system_proxy_enabled", settings.system_proxy_enabled.trim()),
         ("vfs_cache_dir", settings.vfs_cache_dir.trim()),
         ("vfs_cache_max_size", settings.vfs_cache_max_size.trim()),
         ("vfs_cache_max_age", settings.vfs_cache_max_age.trim()),
@@ -844,6 +854,167 @@ fn save_settings_to_db(conn: &Connection, settings: &AppSettings) -> rusqlite::R
         )?;
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct ProxyEnv {
+    http: Option<String>,
+    https: Option<String>,
+    all: Option<String>,
+}
+
+fn apply_saved_external_proxy_settings() {
+    if let Ok(conn) = open_database() {
+        if let Ok(settings) = load_settings(&conn) {
+            apply_external_proxy_settings(&settings);
+        }
+    }
+}
+
+fn apply_external_proxy_settings(settings: &AppSettings) {
+    if !setting_enabled(&settings.system_proxy_enabled) {
+        clear_proxy_env();
+        return;
+    }
+
+    if let Some(proxy) = system_proxy_env() {
+        set_proxy_env(proxy);
+    } else {
+        clear_proxy_env();
+    }
+}
+
+fn setting_enabled(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn set_proxy_env(proxy: ProxyEnv) {
+    clear_proxy_env();
+    if let Some(value) = proxy.http {
+        env::set_var("HTTP_PROXY", &value);
+        env::set_var("http_proxy", &value);
+    }
+    if let Some(value) = proxy.https {
+        env::set_var("HTTPS_PROXY", &value);
+        env::set_var("https_proxy", &value);
+    }
+    if let Some(value) = proxy.all {
+        env::set_var("ALL_PROXY", &value);
+        env::set_var("all_proxy", &value);
+    }
+    let no_proxy = merge_no_proxy(["127.0.0.1", "localhost", "::1"]);
+    env::set_var("NO_PROXY", &no_proxy);
+    env::set_var("no_proxy", no_proxy);
+}
+
+fn clear_proxy_env() {
+    for key in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        env::remove_var(key);
+    }
+}
+
+fn merge_no_proxy(required: [&str; 3]) -> String {
+    let mut entries = env::var("NO_PROXY")
+        .or_else(|_| env::var("no_proxy"))
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    for required_entry in required {
+        if !entries
+            .iter()
+            .any(|entry| entry.eq_ignore_ascii_case(required_entry))
+        {
+            entries.push(required_entry.to_string());
+        }
+    }
+    entries.join(",")
+}
+
+fn system_proxy_env() -> Option<ProxyEnv> {
+    #[cfg(windows)]
+    {
+        windows_system_proxy_env()
+    }
+
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn windows_system_proxy_env() -> Option<ProxyEnv> {
+    let key = windows_registry::CURRENT_USER
+        .open(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
+        .ok()?;
+    if key.get_u32("ProxyEnable").unwrap_or_default() == 0 {
+        return None;
+    }
+    proxy_env_from_server(&key.get_string("ProxyServer").ok()?)
+}
+
+fn proxy_env_from_server(server: &str) -> Option<ProxyEnv> {
+    let server = server.trim();
+    if server.is_empty() {
+        return None;
+    }
+    if !server.contains('=') {
+        let proxy = proxy_url(server, "http");
+        return Some(ProxyEnv {
+            http: Some(proxy.clone()),
+            https: Some(proxy),
+            all: None,
+        });
+    }
+
+    let mut env = ProxyEnv::default();
+    for segment in server.split(';') {
+        let Some((kind, value)) = segment.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        match kind.trim().to_ascii_lowercase().as_str() {
+            "http" => env.http = Some(proxy_url(value, "http")),
+            "https" => env.https = Some(proxy_url(value, "http")),
+            "socks" | "socks5" => {
+                let proxy = proxy_url(value, "socks5");
+                env.http.get_or_insert_with(|| proxy.clone());
+                env.https.get_or_insert_with(|| proxy.clone());
+                env.all = Some(proxy);
+            }
+            _ => {}
+        }
+    }
+    if env.http.is_none() && env.https.is_none() && env.all.is_none() {
+        None
+    } else {
+        Some(env)
+    }
+}
+
+fn proxy_url(value: &str, default_scheme: &str) -> String {
+    let value = value.trim();
+    if value.contains("://") {
+        value.to_string()
+    } else {
+        format!("{default_scheme}://{value}")
+    }
 }
 
 fn replace_scanned_videos(
@@ -1807,6 +1978,7 @@ fn display_path(path: &Path) -> String {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     prepare_runtime_dirs().expect("failed to prepare runtime directories");
+    apply_saved_external_proxy_settings();
     let log_dir = runtime_dir("logs");
     let webview_dir = runtime_dir("webview");
 

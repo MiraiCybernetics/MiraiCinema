@@ -195,6 +195,17 @@ button:disabled {
   font: inherit;
 }
 
+.settings-fields .check-row {
+  display: flex;
+  grid-column: 1 / -1;
+  align-items: center;
+  gap: 10px;
+}
+
+.settings-fields .check-row input {
+  width: auto;
+}
+
 .settings-actions {
   display: flex;
   align-items: center;
