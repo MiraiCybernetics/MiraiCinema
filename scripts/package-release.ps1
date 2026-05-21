@@ -35,6 +35,17 @@ function Find-LibMpv {
     return (Resolve-Path -LiteralPath $candidate).Path
 }
 
+function Build-RcloneBridge {
+    $script = Join-Path $repoPath "scripts\build-rclone-bridge.ps1"
+    powershell -ExecutionPolicy Bypass -File $script | Out-Host
+    $dll = Join-Path $repoPath "native\rclone-bridge\build\rclone_bridge.dll"
+    if (-not (Test-Path -LiteralPath $dll)) {
+        throw "rclone_bridge.dll was not built: $dll"
+    }
+    return (Resolve-Path -LiteralPath $dll).Path
+}
+
+$rcloneBridge = Build-RcloneBridge
 cargo tauri build --no-bundle
 
 $targetDir = $env:CARGO_TARGET_DIR
@@ -56,6 +67,7 @@ New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
 
 Copy-Item -LiteralPath $exePath -Destination (Join-Path $releaseDir "MiraiCinema.exe")
 Copy-Item -LiteralPath (Find-LibMpv) -Destination (Join-Path $releaseDir "libmpv-2.dll")
+Copy-Item -LiteralPath $rcloneBridge -Destination (Join-Path $releaseDir "rclone_bridge.dll")
 Copy-Item -LiteralPath (Join-Path $repoPath "LICENSE") -Destination $releaseDir
 Copy-Item -LiteralPath (Join-Path $repoPath "README.md") -Destination $releaseDir
 Copy-Item -LiteralPath (Join-Path $repoPath "docs\RELEASE.md") -Destination $releaseDir

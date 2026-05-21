@@ -58,7 +58,7 @@ fn desktop_status() -> DesktopStatus {
     let project_dir = project_dir();
     let data_dir = project_dir.join("data");
     let libmpv = probe_libmpv(&project_dir);
-    let rclone = probe_command("rclone", &["version"]);
+    let rclone = probe_rclone_bridge(&project_dir);
     let go = probe_command("go", &["version"]);
 
     DesktopStatus {
@@ -74,7 +74,7 @@ fn desktop_status() -> DesktopStatus {
                 .to_string(),
             "libmpv is loaded dynamically so the bundled DLL can provide codec coverage."
                 .to_string(),
-            "rclone library embedding still needs a Go/Rust FFI bridge; the current probe only verifies the local toolchain boundary."
+            "rclone is loaded through a Go c-shared bridge instead of shelling out to rclone.exe."
                 .to_string(),
         ],
     }
@@ -297,6 +297,114 @@ fn find_libmpv(project_dir: &Path) -> Option<PathBuf> {
     }
 
     find_command_path("libmpv-2.dll")
+}
+
+fn probe_rclone_bridge(project_dir: &Path) -> Probe {
+    let Some(path) = find_rclone_bridge(project_dir) else {
+        return Probe {
+            ok: false,
+            label: "rclone bridge".to_string(),
+            path: None,
+            detail: "rclone_bridge.dll was not found. Run scripts/build-rclone-bridge.ps1."
+                .to_string(),
+        };
+    };
+
+    let result: Result<String, String> = (|| unsafe {
+        type Status = unsafe extern "C" fn() -> *mut c_char;
+        type FreeString = unsafe extern "C" fn(*mut c_char);
+
+        let library = Library::new(&path).map_err(|error| error.to_string())?;
+        let status: Symbol<Status> = library
+            .get(b"MiraiRcloneBridgeStatus\0")
+            .map_err(|error| error.to_string())?;
+        let free_string: Symbol<FreeString> = library
+            .get(b"MiraiRcloneBridgeFreeString\0")
+            .map_err(|error| error.to_string())?;
+
+        let value = status();
+        if value.is_null() {
+            return Err("MiraiRcloneBridgeStatus returned null".to_string());
+        }
+        let raw = CStr::from_ptr(value).to_string_lossy().into_owned();
+        free_string(value);
+        Ok(rclone_bridge_detail(&raw))
+    })();
+
+    match result {
+        Ok(detail) => Probe {
+            ok: true,
+            label: "rclone bridge".to_string(),
+            path: Some(display_path(&path)),
+            detail,
+        },
+        Err(error) => Probe {
+            ok: false,
+            label: "rclone bridge".to_string(),
+            path: Some(display_path(&path)),
+            detail: error,
+        },
+    }
+}
+
+fn rclone_bridge_detail(raw: &str) -> String {
+    let parsed: serde_json::Value = match serde_json::from_str(raw) {
+        Ok(value) => value,
+        Err(_) => return raw.to_string(),
+    };
+    if let Some(error) = parsed.get("error").and_then(serde_json::Value::as_str) {
+        return error.to_string();
+    }
+    let rclone_version = parsed
+        .get("rclone_version")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown rclone");
+    let bridge_version = parsed
+        .get("bridge_version")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown bridge");
+    let go_version = parsed
+        .get("go_version")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown Go");
+    let go_os = parsed
+        .get("go_os")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown-os");
+    let go_arch = parsed
+        .get("go_arch")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown-arch");
+    format!("{rclone_version}; bridge {bridge_version}; {go_version} {go_os}/{go_arch}")
+}
+
+fn find_rclone_bridge(project_dir: &Path) -> Option<PathBuf> {
+    if let Ok(value) = env::var("MIRAICINEMA_RCLONE_BRIDGE_PATH") {
+        let path = PathBuf::from(value);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+
+    let direct_candidates = [
+        project_dir.join("rclone_bridge.dll"),
+        project_dir
+            .join("native")
+            .join("rclone-bridge")
+            .join("build")
+            .join("rclone_bridge.dll"),
+        project_dir
+            .join("src-tauri")
+            .join("resources")
+            .join("rclone_bridge.dll"),
+        env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(|parent| parent.join("rclone_bridge.dll")))
+            .unwrap_or_default(),
+    ];
+    direct_candidates
+        .into_iter()
+        .find(|candidate| candidate.is_file())
 }
 
 fn probe_command(name: &str, args: &[&str]) -> Probe {

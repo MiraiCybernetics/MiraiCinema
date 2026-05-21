@@ -8,13 +8,14 @@ MiraiCinema is a Tauri desktop media library and player for cloud-hosted video f
 - The Rust backend reads the existing SQLite library at `data/miraicinema.db`.
 - The UI lists and searches videos through Tauri `invoke`, not through the legacy Python HTTP API.
 - `libmpv-2.dll` is loaded dynamically and its core initialization is validated at startup.
-- rclone is still a migration boundary. The current Tauri app probes the installed `rclone`; a true Go/Rust FFI bridge is still required before calling rclone as an embedded library.
+- rclone is loaded through a Go `c-shared` bridge at `native/rclone-bridge`.
 
 ## Repository Layout
 
 ```text
 src/                 Tauri frontend assets
 src-tauri/           Rust/Tauri desktop backend
+native/rclone-bridge/ Go c-shared bridge around rclone source
 legacy/python/       Previous Python HTTP implementation kept for reference
 data/                Local runtime data, ignored by git
 dist/                Local release output, ignored by git
@@ -26,6 +27,7 @@ Local development packages such as `mpv-dev-*` are ignored and should not be com
 
 ```powershell
 cargo check --manifest-path src-tauri\Cargo.toml
+.\scripts\build-rclone-bridge.ps1
 cargo tauri build --debug --no-bundle
 ```
 
@@ -55,6 +57,7 @@ The release folder is written under `dist/`, for example:
 dist/MiraiCinema-0.1.0-windows-x64/
   MiraiCinema.exe
   libmpv-2.dll
+  rclone_bridge.dll
   data/miraicinema.db   optional, only with -IncludeData
 ```
 
