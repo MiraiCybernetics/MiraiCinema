@@ -386,7 +386,14 @@ fn first_text<const N: usize>(values: [&str; N]) -> String {
 }
 
 fn project_dir() -> PathBuf {
-    env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    if cwd.join("src-tauri").is_dir() || cwd.join("data").join("miraicinema.db").is_file() {
+        return cwd;
+    }
+    env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+        .unwrap_or(cwd)
 }
 
 fn display_path(path: &Path) -> String {

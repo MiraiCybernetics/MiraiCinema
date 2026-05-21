@@ -27,8 +27,9 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 from metadata import enrich_video_metadata, load_metadata_config
 
 
-APP_ROOT = Path(__file__).resolve().parent
-STATIC_ROOT = APP_ROOT / "static"
+LEGACY_ROOT = Path(__file__).resolve().parent
+APP_ROOT = LEGACY_ROOT.parents[1]
+STATIC_ROOT = LEGACY_ROOT / "static"
 DATA_ROOT = APP_ROOT / "data"
 DB_PATH = DATA_ROOT / "miraicinema.db"
 JOB_STATE_PATH = DATA_ROOT / "job-state.json"
