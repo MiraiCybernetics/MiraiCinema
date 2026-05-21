@@ -9,6 +9,9 @@ const els = {
   libmpvCard: document.querySelector("#libmpvCard"),
   rcloneCard: document.querySelector("#rcloneCard"),
   goCard: document.querySelector("#goCard"),
+  libraryMeta: document.querySelector("#libraryMeta"),
+  searchInput: document.querySelector("#searchInput"),
+  videoList: document.querySelector("#videoList"),
 };
 
 function setCard(card, probe) {
@@ -57,5 +60,110 @@ async function refreshStatus() {
   }
 }
 
+function mediaLabel(video) {
+  if (video.media_type === "tv") {
+    const season = video.season_number
+      ? `S${String(video.season_number).padStart(2, "0")}`
+      : "Season";
+    const episode = video.episode_number
+      ? `E${String(video.episode_number).padStart(2, "0")}`
+      : "Episode";
+    return `${season}${episode}`;
+  }
+  return video.release_year || video.media_type || "Video";
+}
+
+function formatBytes(value) {
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let size = Number(value || 0);
+  let unit = 0;
+  while (size >= 1024 && unit < units.length - 1) {
+    size /= 1024;
+    unit += 1;
+  }
+  return `${size.toFixed(unit ? 1 : 0)} ${units[unit]}`;
+}
+
+function renderVideos(payload) {
+  els.libraryMeta.textContent = `${payload.total} 个视频 · ${payload.database}`;
+  els.videoList.innerHTML = "";
+  if (!payload.items.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty-list";
+    empty.textContent = "没有匹配的视频";
+    els.videoList.appendChild(empty);
+    return;
+  }
+
+  for (const video of payload.items) {
+    const item = document.createElement("article");
+    item.className = "video-item";
+
+    if (video.poster_url) {
+      const poster = document.createElement("img");
+      poster.className = "video-poster";
+      poster.src = video.poster_url;
+      poster.alt = "";
+      item.appendChild(poster);
+    } else {
+      const poster = document.createElement("div");
+      poster.className = "video-poster placeholder";
+      poster.textContent = "MiraiCinema";
+      item.appendChild(poster);
+    }
+
+    const body = document.createElement("div");
+    body.className = "video-body";
+
+    const title = document.createElement("h3");
+    title.textContent = video.title;
+    body.appendChild(title);
+
+    const meta = document.createElement("p");
+    meta.className = "video-meta";
+    meta.textContent = `${mediaLabel(video)} · ${formatBytes(video.size)} · ${video.metadata_status}`;
+    body.appendChild(meta);
+
+    const path = document.createElement("p");
+    path.className = "video-path";
+    path.textContent = video.rel_path || video.name;
+    body.appendChild(path);
+
+    if (video.overview) {
+      const overview = document.createElement("p");
+      overview.className = "video-overview";
+      overview.textContent = video.overview;
+      body.appendChild(overview);
+    }
+
+    item.appendChild(body);
+    els.videoList.appendChild(item);
+  }
+}
+
+async function loadVideos() {
+  if (!tauriInvoke) {
+    return;
+  }
+  const payload = await tauriInvoke("list_videos", {
+    query: els.searchInput.value.trim(),
+    limit: 300,
+  });
+  renderVideos(payload);
+}
+
+let searchTimer = 0;
+els.searchInput.addEventListener("input", () => {
+  window.clearTimeout(searchTimer);
+  searchTimer = window.setTimeout(() => {
+    loadVideos().catch((error) => {
+      els.libraryMeta.textContent = error.message || String(error);
+    });
+  }, 160);
+});
+
 els.refreshBtn.addEventListener("click", refreshStatus);
 refreshStatus();
+loadVideos().catch((error) => {
+  els.libraryMeta.textContent = error.message || String(error);
+});

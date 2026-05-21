@@ -1,4 +1,5 @@
 use libloading::{Library, Symbol};
+use rusqlite::{params_from_iter, Connection};
 use serde::Serialize;
 use std::{
     env,
@@ -28,9 +29,33 @@ struct DesktopStatus {
     notes: Vec<String>,
 }
 
+#[derive(Serialize)]
+struct VideoList {
+    database: String,
+    total: i64,
+    items: Vec<VideoItem>,
+}
+
+#[derive(Serialize)]
+struct VideoItem {
+    id: i64,
+    title: String,
+    name: String,
+    rel_path: String,
+    media_type: String,
+    release_year: Option<i64>,
+    season_number: Option<i64>,
+    episode_number: Option<i64>,
+    episode_title: String,
+    poster_url: String,
+    overview: String,
+    metadata_status: String,
+    size: i64,
+}
+
 #[tauri::command]
 fn desktop_status() -> DesktopStatus {
-    let project_dir = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let project_dir = project_dir();
     let data_dir = project_dir.join("data");
     let libmpv = probe_libmpv(&project_dir);
     let rclone = probe_command("rclone", &["version"]);
@@ -53,6 +78,117 @@ fn desktop_status() -> DesktopStatus {
                 .to_string(),
         ],
     }
+}
+
+#[tauri::command]
+fn list_videos(query: Option<String>, limit: Option<i64>) -> Result<VideoList, String> {
+    let project_dir = project_dir();
+    let database = project_dir.join("data").join("miraicinema.db");
+    let conn = Connection::open(&database).map_err(|error| error.to_string())?;
+    let query = query.unwrap_or_default();
+    let query = query.trim();
+    let limit = limit.unwrap_or(300).clamp(1, 1000);
+    let searchable_fields = [
+        "name",
+        "rel_path",
+        "media_type",
+        "parsed_title",
+        "display_title",
+        "chinese_title",
+        "original_title",
+        "episode_title",
+        "overview",
+        "cast_json",
+        "metadata_id",
+        "metadata_source",
+        "metadata_status",
+        "metadata_error",
+        "CAST(release_year AS TEXT)",
+        "CAST(season_number AS TEXT)",
+        "CAST(episode_number AS TEXT)",
+    ];
+    let (where_clause, bind_values) = if query.is_empty() {
+        (String::new(), Vec::new())
+    } else {
+        let pattern = format!("%{}%", query);
+        let filters = searchable_fields
+            .iter()
+            .map(|field| format!("{field} LIKE ? COLLATE NOCASE"))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        (
+            format!(" WHERE {filters}"),
+            vec![pattern; searchable_fields.len()],
+        )
+    };
+
+    let total_sql = format!("SELECT COUNT(*) FROM videos{where_clause}");
+    let total = conn
+        .query_row(&total_sql, params_from_iter(bind_values.iter()), |row| {
+            row.get::<_, i64>(0)
+        })
+        .map_err(|error| error.to_string())?;
+
+    let list_sql = format!(
+        r#"
+        SELECT id, name, rel_path, media_type, parsed_title, display_title,
+               chinese_title, original_title, release_year, season_number,
+               episode_number, episode_title, poster_url, overview,
+               metadata_status, size
+        FROM videos
+        {where_clause}
+        ORDER BY
+          CASE media_type WHEN 'tv' THEN 0 WHEN 'movie' THEN 1 ELSE 2 END,
+          COALESCE(chinese_title, display_title, original_title, parsed_title, name),
+          COALESCE(season_number, 0),
+          COALESCE(episode_number, 0),
+          name
+        LIMIT {limit}
+        "#
+    );
+    let mut statement = conn.prepare(&list_sql).map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map(params_from_iter(bind_values.iter()), |row| {
+            let name: String = row.get("name")?;
+            let parsed_title: String = row.get("parsed_title")?;
+            let display_title: String = row.get("display_title")?;
+            let chinese_title: String = row.get("chinese_title")?;
+            let original_title: String = row.get("original_title")?;
+            let title = first_text([
+                display_title.as_str(),
+                chinese_title.as_str(),
+                original_title.as_str(),
+                parsed_title.as_str(),
+                name.as_str(),
+            ]);
+            Ok(VideoItem {
+                id: row.get("id")?,
+                title,
+                name,
+                rel_path: row.get("rel_path")?,
+                media_type: row.get("media_type")?,
+                release_year: row.get("release_year")?,
+                season_number: row.get("season_number")?,
+                episode_number: row.get("episode_number")?,
+                episode_title: row.get("episode_title")?,
+                poster_url: row.get("poster_url")?,
+                overview: row.get("overview")?,
+                metadata_status: row.get("metadata_status")?,
+                size: row.get("size")?,
+            })
+        })
+        .map_err(|error| error.to_string())?;
+
+    let mut items = Vec::new();
+    for row in rows {
+        items.push(row.map_err(|error| error.to_string())?);
+    }
+
+    Ok(VideoList {
+        database: display_path(&database),
+        total,
+        items,
+    })
 }
 
 fn probe_libmpv(project_dir: &Path) -> Probe {
@@ -211,6 +347,19 @@ fn first_non_empty_line(text: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+fn first_text<const N: usize>(values: [&str; N]) -> String {
+    values
+        .into_iter()
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn project_dir() -> PathBuf {
+    env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
 fn display_path(path: &Path) -> String {
     path.display().to_string()
 }
@@ -219,7 +368,7 @@ fn display_path(path: &Path) -> String {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_log::Builder::default().build())
-        .invoke_handler(tauri::generate_handler![desktop_status])
+        .invoke_handler(tauri::generate_handler![desktop_status, list_videos])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

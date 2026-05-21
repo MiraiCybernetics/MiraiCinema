@@ -76,6 +76,17 @@
           <span>下一步会把 libmpv 渲染面板接入这个区域。</span>
         </div>
       </section>
+
+      <section class="library-panel" aria-label="视频库">
+        <div class="library-toolbar">
+          <div>
+            <h2>视频库</h2>
+            <p id="libraryMeta">等待读取 SQLite</p>
+          </div>
+          <input id="searchInput" type="search" placeholder="搜索标题、路径、演员、状态" />
+        </div>
+        <div id="videoList" class="video-list"></div>
+      </section>
     </main>
     <script src="./main.js"></script>
   </body>
