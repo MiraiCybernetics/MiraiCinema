@@ -1,6 +1,8 @@
 const tauriInvoke = window.__TAURI__?.core?.invoke;
 let playerActive = false;
-let surfaceSyncTimer = 0;
+let surfaceSyncFrame = 0;
+let surfaceTrackingTimer = 0;
+let lastSurfaceKey = "";
 let runtimePreparePending = false;
 let runtimePrepared = false;
 
@@ -247,13 +249,29 @@ function playerSurfaceBounds(visible) {
   };
 }
 
+function surfaceBoundsKey(bounds) {
+  return [
+    Math.round(bounds.x),
+    Math.round(bounds.y),
+    Math.round(bounds.width),
+    Math.round(bounds.height),
+    bounds.visible ? 1 : 0,
+  ].join(":");
+}
+
 async function syncPlayerSurface(visible = playerActive) {
   if (!tauriInvoke) {
     return;
   }
+  const bounds = playerSurfaceBounds(visible);
+  const key = surfaceBoundsKey(bounds);
+  if (key === lastSurfaceKey) {
+    return;
+  }
   await tauriInvoke("set_player_surface", {
-    bounds: playerSurfaceBounds(visible),
+    bounds,
   });
+  lastSurfaceKey = key;
 }
 
 async function preparePlaybackRuntime({ force = false } = {}) {
@@ -285,12 +303,34 @@ async function preparePlaybackRuntime({ force = false } = {}) {
 }
 
 function scheduleSurfaceSync() {
-  window.clearTimeout(surfaceSyncTimer);
-  surfaceSyncTimer = window.setTimeout(() => {
+  if (surfaceSyncFrame) {
+    return;
+  }
+  surfaceSyncFrame = window.requestAnimationFrame(() => {
+    surfaceSyncFrame = 0;
     syncPlayerSurface().catch((error) => {
       els.scanState.textContent = error.message || String(error);
     });
-  }, 80);
+  });
+}
+
+function startSurfaceTracking() {
+  if (surfaceTrackingTimer) {
+    return;
+  }
+  surfaceTrackingTimer = window.setInterval(() => {
+    if (playerActive) {
+      scheduleSurfaceSync();
+    }
+  }, 120);
+}
+
+function stopSurfaceTracking() {
+  if (!surfaceTrackingTimer) {
+    return;
+  }
+  window.clearInterval(surfaceTrackingTimer);
+  surfaceTrackingTimer = 0;
 }
 
 function isTvVideo(video) {
@@ -679,12 +719,14 @@ async function playVideo(id, button) {
     await syncPlayerSurface(true);
     const result = await tauriInvoke("play_video", { id });
     playerActive = true;
+    startSurfaceTracking();
     els.scanState.textContent = `正在播放：${result.title}`;
     setPlayerEnabled(true);
     setPlayerInfo("正在播放", result.title);
     scheduleSurfaceSync();
   } catch (error) {
     playerActive = false;
+    stopSurfaceTracking();
     await syncPlayerSurface(false).catch(() => {});
     const message = errorMessage(error);
     els.scanState.textContent = message;
@@ -739,6 +781,7 @@ async function stopPlayer() {
     await tauriInvoke("player_stop");
     playerActive = false;
     runtimePrepared = false;
+    stopSurfaceTracking();
     setPlayerEnabled(false);
     setPlayerInfo("未播放", "选择一个视频开始播放");
     await syncPlayerSurface(false);
@@ -782,6 +825,9 @@ els.stopBtn.addEventListener("click", stopPlayer);
 els.volumeSlider.addEventListener("change", setPlayerVolume);
 window.addEventListener("resize", scheduleSurfaceSync);
 window.addEventListener("scroll", scheduleSurfaceSync, true);
+document.addEventListener("scroll", scheduleSurfaceSync, true);
+window.visualViewport?.addEventListener("scroll", scheduleSurfaceSync);
+window.visualViewport?.addEventListener("resize", scheduleSurfaceSync);
 window.setTimeout(() => {
   loadSettings().catch((error) => {
     els.scanState.textContent = error.message || String(error);
