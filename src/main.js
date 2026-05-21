@@ -210,6 +210,186 @@ function scheduleSurfaceSync() {
   }, 80);
 }
 
+function isTvVideo(video) {
+  return (
+    video.media_type === "tv" ||
+    Boolean(video.season_number) ||
+    Boolean(video.episode_number) ||
+    Boolean(seasonFromPath(video.rel_path)) ||
+    Boolean(episodeFromPath(video.rel_path))
+  );
+}
+
+function seasonFor(video) {
+  return Number(video.season_number || seasonFromPath(video.rel_path) || 1);
+}
+
+function episodeFor(video) {
+  return Number(video.episode_number || episodeFromPath(video.rel_path) || 0);
+}
+
+function parseLooseNumber(value) {
+  const text = String(value || "").trim();
+  if (!text) {
+    return null;
+  }
+  if (/^\d+$/.test(text)) {
+    return Number(text);
+  }
+  const digits = {
+    零: 0,
+    一: 1,
+    二: 2,
+    两: 2,
+    三: 3,
+    四: 4,
+    五: 5,
+    六: 6,
+    七: 7,
+    八: 8,
+    九: 9,
+  };
+  if (text === "十") {
+    return 10;
+  }
+  const tenIndex = text.indexOf("十");
+  if (tenIndex >= 0) {
+    const left = text.slice(0, tenIndex);
+    const right = text.slice(tenIndex + 1);
+    const tens = left ? digits[left] || 0 : 1;
+    return tens * 10 + (right ? digits[right] || 0 : 0);
+  }
+  return Object.prototype.hasOwnProperty.call(digits, text) ? digits[text] : null;
+}
+
+function seasonFromPath(path) {
+  const match = String(path || "").match(
+    /(?:season[\s._-]*(\d{1,2})|s(\d{1,2})|第?([零一二两三四五六七八九十\d]{1,3})[季部])/i,
+  );
+  return match ? parseLooseNumber(match[1] || match[2] || match[3]) : null;
+}
+
+function episodeFromPath(path) {
+  const match = String(path || "").match(
+    /(?:s\d{1,2}e(\d{1,3})|(?:^|[\s._-])e(?:p|pisode)?[\s._-]*(\d{1,3})|第([零一二两三四五六七八九十\d]{1,3})[集话話])/i,
+  );
+  return match ? parseLooseNumber(match[1] || match[2] || match[3]) : null;
+}
+
+function cleanSeriesTitle(value) {
+  return String(value || "")
+    .replace(/\.[a-z0-9]{2,5}$/i, "")
+    .replace(/[[(（【][^\])）】]*(?:19|20)\d{2}[^\])）】]*[\])）】]/g, " ")
+    .replace(
+      /[[(（【][^\])）】]*(?:season\s*\d{1,2}|s\d{1,2}(?:e\d{1,3})?|第?[零一二三四五六七八九十百\d]{1,3}\s*[季部]|[零一二三四五六七八九十百\d]{1,3}\s*季)[^\])）】]*[\])）】]/gi,
+      " ",
+    )
+    .replace(/(?:^|[\s._-])s\d{1,2}e\d{1,3}.*$/i, " ")
+    .replace(/(?:^|[\s._-])s\d{1,2}(?:$|[\s._-]).*$/i, " ")
+    .replace(/(?:^|[\s._-])season[\s._-]*\d{1,2}.*$/i, " ")
+    .replace(/第?[零一二三四五六七八九十百\d]{1,3}\s*[季部].*$/i, " ")
+    .replace(/[[(（【]?(?:19|20)\d{2}[\])）】]?/g, " ")
+    .replace(/[._-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function isSeasonSegment(value) {
+  return /^(?:season[\s._-]*\d{1,2}|s\d{1,2}|第?[零一二两三四五六七八九十\d]{1,3}[季部])$/i.test(
+    String(value || "").trim(),
+  );
+}
+
+function seriesTitleFromPath(video) {
+  const parts = String(video.rel_path || video.name || "")
+    .split(/[\\/]/)
+    .filter(Boolean);
+  if (!parts.length) {
+    return "";
+  }
+  const directories = parts.slice(0, -1);
+  const seasonIndex = directories.findIndex(isSeasonSegment);
+  if (seasonIndex > 0) {
+    return cleanSeriesTitle(directories[seasonIndex - 1]);
+  }
+  if (directories.length && !isSeasonSegment(directories[directories.length - 1])) {
+    return cleanSeriesTitle(directories[directories.length - 1]);
+  }
+  return cleanSeriesTitle(parts[parts.length - 1]);
+}
+
+function seriesDisplayTitle(videos) {
+  const first = videos[0] || {};
+  return (
+    cleanSeriesTitle(first.title) ||
+    seriesTitleFromPath(first) ||
+    first.title ||
+    first.name ||
+    "Series"
+  );
+}
+
+function seriesGroupKey(video) {
+  const title =
+    cleanSeriesTitle(video.title) ||
+    seriesTitleFromPath(video) ||
+    video.title ||
+    video.name ||
+    video.rel_path;
+  return String(title)
+    .toLocaleLowerCase("zh-CN")
+    .replace(/[\s:：,，.。'"“”‘’()[\]（）【】_-]+/g, "");
+}
+
+function groupedVideos(items) {
+  const output = [];
+  const series = new Map();
+  for (const video of items) {
+    if (!isTvVideo(video)) {
+      output.push({ type: "video", video });
+      continue;
+    }
+    const key = seriesGroupKey(video);
+    if (!series.has(key)) {
+      const group = { type: "series", key, videos: [] };
+      series.set(key, group);
+      output.push(group);
+    }
+    series.get(key).videos.push(video);
+  }
+  return output;
+}
+
+function createPoster(video, className) {
+  if (video.poster_url) {
+    const poster = document.createElement("img");
+    poster.className = className;
+    poster.src = video.poster_url;
+    poster.alt = "";
+    poster.loading = "lazy";
+    return poster;
+  }
+  const poster = document.createElement("div");
+  poster.className = `${className} placeholder`;
+  poster.textContent = "MiraiCinema";
+  return poster;
+}
+
+function createPlayButton(video) {
+  const playBtn = document.createElement("button");
+  playBtn.type = "button";
+  playBtn.textContent = "播放";
+  playBtn.addEventListener("click", () => playVideo(video.id, playBtn));
+  return playBtn;
+}
+
+function renderVideoActions(video) {
+  const actions = document.createElement("div");
+  actions.className = "video-actions";
+  actions.appendChild(createPlayButton(video));
+  return actions;
+}
+
 function renderVideos(payload) {
   els.libraryMeta.textContent = `${payload.total} 个视频 · ${payload.database}`;
   els.videoList.innerHTML = "";
@@ -221,59 +401,188 @@ function renderVideos(payload) {
     return;
   }
 
-  for (const video of payload.items) {
-    const item = document.createElement("article");
-    item.className = "video-item";
-
-    if (video.poster_url) {
-      const poster = document.createElement("img");
-      poster.className = "video-poster";
-      poster.src = video.poster_url;
-      poster.alt = "";
-      item.appendChild(poster);
-    } else {
-      const poster = document.createElement("div");
-      poster.className = "video-poster placeholder";
-      poster.textContent = "MiraiCinema";
-      item.appendChild(poster);
-    }
-
-    const body = document.createElement("div");
-    body.className = "video-body";
-
-    const title = document.createElement("h3");
-    title.textContent = video.title;
-    body.appendChild(title);
-
-    const meta = document.createElement("p");
-    meta.className = "video-meta";
-    meta.textContent = `${mediaLabel(video)} · ${formatBytes(video.size)} · ${video.metadata_status}`;
-    body.appendChild(meta);
-
-    const path = document.createElement("p");
-    path.className = "video-path";
-    path.textContent = video.rel_path || video.name;
-    body.appendChild(path);
-
-    if (video.overview) {
-      const overview = document.createElement("p");
-      overview.className = "video-overview";
-      overview.textContent = video.overview;
-      body.appendChild(overview);
-    }
-
-    const actions = document.createElement("div");
-    actions.className = "video-actions";
-    const playBtn = document.createElement("button");
-    playBtn.type = "button";
-    playBtn.textContent = "播放";
-    playBtn.addEventListener("click", () => playVideo(video.id, playBtn));
-    actions.appendChild(playBtn);
-    body.appendChild(actions);
-
-    item.appendChild(body);
-    els.videoList.appendChild(item);
+  for (const entry of groupedVideos(payload.items)) {
+    els.videoList.appendChild(
+      entry.type === "series"
+        ? renderSeriesGroup(entry.videos)
+        : renderSingleVideo(entry.video),
+    );
   }
+}
+
+function renderSingleVideo(video) {
+  const item = document.createElement("article");
+  item.className = "video-item";
+  item.appendChild(createPoster(video, "video-poster"));
+
+  const body = document.createElement("div");
+  body.className = "video-body";
+
+  const title = document.createElement("h3");
+  title.textContent = video.title;
+  body.appendChild(title);
+
+  const meta = document.createElement("p");
+  meta.className = "video-meta";
+  meta.textContent = `${mediaLabel(video)} · ${formatBytes(video.size)} · ${video.metadata_status}`;
+  body.appendChild(meta);
+
+  const path = document.createElement("p");
+  path.className = "video-path";
+  path.textContent = video.rel_path || video.name;
+  body.appendChild(path);
+
+  if (video.overview) {
+    const overview = document.createElement("p");
+    overview.className = "video-overview";
+    overview.textContent = video.overview;
+    body.appendChild(overview);
+  }
+
+  body.appendChild(renderVideoActions(video));
+  item.appendChild(body);
+  return item;
+}
+
+function renderSeriesGroup(videos) {
+  const sorted = [...videos].sort(
+    (a, b) => seasonFor(a) - seasonFor(b) || episodeFor(a) - episodeFor(b),
+  );
+  const posterSource = sorted.find((video) => video.poster_url) || sorted[0];
+  const bySeason = new Map();
+  for (const video of sorted) {
+    const season = seasonFor(video);
+    if (!bySeason.has(season)) {
+      bySeason.set(season, []);
+    }
+    bySeason.get(season).push(video);
+  }
+
+  const group = document.createElement("article");
+  group.className = "series-group is-collapsed";
+
+  const header = document.createElement("div");
+  header.className = "series-header";
+  header.tabIndex = 0;
+  header.setAttribute("role", "button");
+  header.appendChild(createPoster(posterSource, "series-poster"));
+
+  const titleWrap = document.createElement("div");
+  titleWrap.className = "series-title";
+  const title = document.createElement("h3");
+  title.textContent = seriesDisplayTitle(sorted);
+  const meta = document.createElement("p");
+  meta.className = "video-meta";
+  meta.textContent = `${bySeason.size} 季 · ${sorted.length} 集`;
+  titleWrap.append(title, meta);
+  header.appendChild(titleWrap);
+
+  const toggle = document.createElement("button");
+  toggle.className = "series-toggle";
+  toggle.type = "button";
+  toggle.textContent = "展开";
+  header.appendChild(toggle);
+  group.appendChild(header);
+
+  const content = document.createElement("div");
+  content.className = "series-content";
+  for (const [season, episodes] of bySeason) {
+    content.appendChild(renderSeasonBlock(season, episodes));
+  }
+  group.appendChild(content);
+
+  function setCollapsed(collapsed) {
+    group.classList.toggle("is-collapsed", collapsed);
+    toggle.textContent = collapsed ? "展开" : "收起";
+  }
+
+  function toggleGroup() {
+    setCollapsed(!group.classList.contains("is-collapsed"));
+  }
+
+  header.addEventListener("click", toggleGroup);
+  toggle.addEventListener("click", (event) => {
+    event.stopPropagation();
+    toggleGroup();
+  });
+  header.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      toggleGroup();
+    }
+  });
+
+  return group;
+}
+
+function renderSeasonBlock(season, episodes) {
+  const block = document.createElement("section");
+  block.className = "season-block is-collapsed";
+
+  const header = document.createElement("div");
+  header.className = "season-header";
+  header.tabIndex = 0;
+  header.setAttribute("role", "button");
+
+  const title = document.createElement("h4");
+  title.textContent = `Season ${String(season).padStart(2, "0")}`;
+  const meta = document.createElement("span");
+  meta.className = "season-meta";
+  meta.textContent = `${episodes.length} 集`;
+  const toggle = document.createElement("button");
+  toggle.className = "season-toggle";
+  toggle.type = "button";
+  toggle.textContent = "展开";
+  header.append(title, meta, toggle);
+  block.appendChild(header);
+
+  const list = document.createElement("div");
+  list.className = "season-episodes";
+  for (const video of episodes) {
+    list.appendChild(renderEpisodeRow(video));
+  }
+  block.appendChild(list);
+
+  function setCollapsed(collapsed) {
+    block.classList.toggle("is-collapsed", collapsed);
+    toggle.textContent = collapsed ? "展开" : "收起";
+  }
+
+  function toggleSeason() {
+    setCollapsed(!block.classList.contains("is-collapsed"));
+  }
+
+  header.addEventListener("click", toggleSeason);
+  toggle.addEventListener("click", (event) => {
+    event.stopPropagation();
+    toggleSeason();
+  });
+  header.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      toggleSeason();
+    }
+  });
+
+  return block;
+}
+
+function renderEpisodeRow(video) {
+  const row = document.createElement("div");
+  row.className = "episode-row";
+
+  const label = document.createElement("div");
+  label.className = "episode-label";
+  const episode = episodeFor(video);
+  const episodeText = episode ? `E${String(episode).padStart(2, "0")}` : "Episode";
+  label.textContent = `${episodeText} ${video.episode_title || video.name || video.title}`;
+
+  const meta = document.createElement("div");
+  meta.className = "episode-meta";
+  meta.textContent = `${formatBytes(video.size)} · ${video.rel_path || video.name}`;
+
+  row.append(label, meta, renderVideoActions(video));
+  return row;
 }
 
 async function playVideo(id, button) {
