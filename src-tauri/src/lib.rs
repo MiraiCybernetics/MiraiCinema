@@ -3,7 +3,7 @@ use rusqlite::{params_from_iter, Connection};
 use serde::Serialize;
 use std::{
     env,
-    ffi::{c_char, c_int, c_ulong, c_void, CStr},
+    ffi::{c_char, c_int, c_ulong, c_void, CStr, CString},
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -191,6 +191,31 @@ fn list_videos(query: Option<String>, limit: Option<i64>) -> Result<VideoList, S
     })
 }
 
+#[tauri::command]
+fn rclone_list(
+    config_path: String,
+    remote_path: String,
+    limit: Option<i32>,
+) -> Result<serde_json::Value, String> {
+    let project_dir = project_dir();
+    let bridge_path = find_rclone_bridge(&project_dir).ok_or_else(|| {
+        "rclone_bridge.dll was not found. Run scripts/build-rclone-bridge.ps1.".to_string()
+    })?;
+    let config_path = CString::new(config_path).map_err(|error| error.to_string())?;
+    let remote_path = CString::new(remote_path).map_err(|error| error.to_string())?;
+    let raw = call_rclone_list(
+        &bridge_path,
+        config_path.as_ptr(),
+        remote_path.as_ptr(),
+        limit.unwrap_or(1000).clamp(1, 10000),
+    )?;
+    let value: serde_json::Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+    if let Some(error) = value.get("error").and_then(serde_json::Value::as_str) {
+        return Err(error.to_string());
+    }
+    Ok(value)
+}
+
 fn probe_libmpv(project_dir: &Path) -> Probe {
     let Some(path) = find_libmpv(project_dir) else {
         return Probe {
@@ -344,6 +369,34 @@ fn probe_rclone_bridge(project_dir: &Path) -> Probe {
             path: Some(display_path(&path)),
             detail: error,
         },
+    }
+}
+
+fn call_rclone_list(
+    bridge_path: &Path,
+    config_path: *const c_char,
+    remote_path: *const c_char,
+    limit: i32,
+) -> Result<String, String> {
+    unsafe {
+        type ListJson = unsafe extern "C" fn(*const c_char, *const c_char, c_int) -> *mut c_char;
+        type FreeString = unsafe extern "C" fn(*mut c_char);
+
+        let library = Library::new(bridge_path).map_err(|error| error.to_string())?;
+        let list_json: Symbol<ListJson> = library
+            .get(b"MiraiRcloneListJson\0")
+            .map_err(|error| error.to_string())?;
+        let free_string: Symbol<FreeString> = library
+            .get(b"MiraiRcloneBridgeFreeString\0")
+            .map_err(|error| error.to_string())?;
+
+        let value = list_json(config_path, remote_path, limit as c_int);
+        if value.is_null() {
+            return Err("MiraiRcloneListJson returned null".to_string());
+        }
+        let raw = CStr::from_ptr(value).to_string_lossy().into_owned();
+        free_string(value);
+        Ok(raw)
     }
 }
 
@@ -512,7 +565,11 @@ fn display_path(path: &Path) -> String {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_log::Builder::default().build())
-        .invoke_handler(tauri::generate_handler![desktop_status, list_videos])
+        .invoke_handler(tauri::generate_handler![
+            desktop_status,
+            list_videos,
+            rclone_list
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

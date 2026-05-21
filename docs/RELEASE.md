@@ -9,11 +9,13 @@ This is the first local Tauri desktop release of MiraiCinema.
 - Displays and searches the video library without the legacy Python HTTP server.
 - Dynamically loads `libmpv-2.dll` and validates that the mpv core can initialize.
 - Dynamically loads `rclone_bridge.dll`, a Go `c-shared` bridge that imports rclone source.
+- Exposes a Tauri `rclone_list` command backed by the bridge for read-only remote listing.
 - Keeps the legacy Python implementation under `legacy/python/` for reference during migration.
 
 Known limitations:
 
 - Playback is not wired to the libmpv rendering surface yet.
-- rclone remote listing and streaming APIs are not wired through the bridge yet.
+- The desktop scan workflow is not wired to the rclone bridge list API yet.
+- Streaming APIs are not wired through the rclone bridge yet.
 - The portable release folder expects `libmpv-2.dll` next to `MiraiCinema.exe`.
 - The portable release folder expects `rclone_bridge.dll` next to `MiraiCinema.exe`.
