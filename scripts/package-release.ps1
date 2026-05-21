@@ -9,6 +9,9 @@ $repo = Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")
 $repoPath = $repo.Path
 $releaseRoot = Join-Path $repoPath "dist"
 $releaseDir = Join-Path $releaseRoot "MiraiCinema-$Version-windows-x64"
+$cacheRoot = Join-Path $repoPath "data\build-cache"
+$cargoTargetDir = Join-Path $cacheRoot "cargo-target"
+$tempDir = Join-Path $cacheRoot "temp"
 
 function Assert-UnderRepo([string]$Path) {
     $full = [System.IO.Path]::GetFullPath($Path)
@@ -45,13 +48,15 @@ function Build-RcloneBridge {
     return (Resolve-Path -LiteralPath $dll).Path
 }
 
+New-Item -ItemType Directory -Force -Path $cargoTargetDir, $tempDir | Out-Null
+$env:CARGO_TARGET_DIR = $cargoTargetDir
+$env:TEMP = $tempDir
+$env:TMP = $tempDir
+
 $rcloneBridge = Build-RcloneBridge
 cargo tauri build --no-bundle
 
-$targetDir = $env:CARGO_TARGET_DIR
-if (-not $targetDir) {
-    $targetDir = Join-Path $repoPath "src-tauri\target"
-}
+$targetDir = $cargoTargetDir
 $exePath = Join-Path $targetDir "release\miraicinema.exe"
 if (-not (Test-Path -LiteralPath $exePath)) {
     throw "Release executable not found: $exePath"

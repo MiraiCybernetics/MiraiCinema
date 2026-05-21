@@ -10,6 +10,7 @@ use std::{
     sync::{Mutex, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
+use tauri_plugin_log::{Target, TargetKind};
 
 #[cfg(windows)]
 use windows::{
@@ -190,7 +191,7 @@ async fn desktop_status() -> Result<DesktopStatus, String> {
 
 fn desktop_status_blocking() -> DesktopStatus {
     let project_dir = project_dir();
-    let data_dir = project_dir.join("data");
+    let data_dir = runtime_data_dir();
     let libmpv = probe_libmpv(&project_dir);
     let rclone = probe_rclone_bridge(&project_dir);
     let go = probe_command("go");
@@ -556,7 +557,7 @@ fn set_player_surface(
 }
 
 fn open_database() -> Result<Connection, String> {
-    let data_dir = project_dir().join("data");
+    let data_dir = runtime_data_dir();
     fs::create_dir_all(&data_dir).map_err(|error| error.to_string())?;
     let conn =
         Connection::open(data_dir.join("miraicinema.db")).map_err(|error| error.to_string())?;
@@ -623,6 +624,7 @@ fn init_database(conn: &Connection) -> rusqlite::Result<()> {
         }
     }
     insert_default_settings(conn)?;
+    migrate_runtime_settings(conn)?;
     Ok(())
 }
 
@@ -637,6 +639,40 @@ fn insert_default_settings(conn: &Connection) -> rusqlite::Result<()> {
         )?;
     }
     Ok(())
+}
+
+fn migrate_runtime_settings(conn: &Connection) -> rusqlite::Result<()> {
+    reset_path_setting_outside_project(conn, "vfs_cache_dir", runtime_dir("vfs-cache"))
+}
+
+fn reset_path_setting_outside_project(
+    conn: &Connection,
+    key: &str,
+    fallback: PathBuf,
+) -> rusqlite::Result<()> {
+    let value = setting_value(conn, key)?.unwrap_or_default();
+    if should_reset_runtime_path(&value) {
+        conn.execute(
+            "UPDATE settings SET value = ? WHERE key = ?",
+            (display_path(&fallback), key),
+        )?;
+    }
+    Ok(())
+}
+
+fn should_reset_runtime_path(value: &str) -> bool {
+    let value = value.trim();
+    if value.is_empty() {
+        return true;
+    }
+    let path = PathBuf::from(value);
+    if !path.is_absolute() {
+        return false;
+    }
+    let project = project_dir();
+    let full_path = fs::canonicalize(&path).unwrap_or(path);
+    let project = fs::canonicalize(&project).unwrap_or(project);
+    !full_path.starts_with(project)
 }
 
 fn load_settings(conn: &Connection) -> rusqlite::Result<AppSettings> {
@@ -667,7 +703,7 @@ fn default_setting_value(key: &str) -> String {
         "llm_rpm" => "60",
         "tmdb_language" => "zh-CN",
         "metadata_workers" => "16",
-        "vfs_cache_dir" => "data/vfs-cache",
+        "vfs_cache_dir" => return display_path(&runtime_data_dir().join("vfs-cache")),
         "vfs_cache_max_size" => "10G",
         "vfs_cache_max_age" => "2h",
         _ => "",
@@ -1456,8 +1492,34 @@ fn project_dir() -> PathBuf {
         .unwrap_or(cwd)
 }
 
+fn runtime_data_dir() -> PathBuf {
+    project_dir().join("data")
+}
+
+fn runtime_dir(name: &str) -> PathBuf {
+    runtime_data_dir().join(name)
+}
+
+fn prepare_runtime_dirs() -> Result<(), String> {
+    let data_dir = runtime_data_dir();
+    for dir in [
+        data_dir,
+        runtime_dir("logs"),
+        runtime_dir("temp"),
+        runtime_dir("webview"),
+        runtime_dir("vfs-cache"),
+    ] {
+        fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    }
+    let temp_dir = runtime_dir("temp");
+    env::set_var("TMP", &temp_dir);
+    env::set_var("TEMP", &temp_dir);
+    env::set_var("TMPDIR", &temp_dir);
+    Ok(())
+}
+
 fn database_path() -> PathBuf {
-    project_dir().join("data").join("miraicinema.db")
+    runtime_data_dir().join("miraicinema.db")
 }
 
 fn display_path(path: &Path) -> String {
@@ -1466,8 +1528,29 @@ fn display_path(path: &Path) -> String {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    prepare_runtime_dirs().expect("failed to prepare runtime directories");
+    let log_dir = runtime_dir("logs");
+    let webview_dir = runtime_dir("webview");
+
     tauri::Builder::default()
-        .plugin(tauri_plugin_log::Builder::default().build())
+        .plugin(
+            tauri_plugin_log::Builder::new()
+                .clear_targets()
+                .target(Target::new(TargetKind::Folder {
+                    path: log_dir,
+                    file_name: Some("miraicinema".to_string()),
+                }))
+                .build(),
+        )
+        .setup(move |app| {
+            let window_config = app.config().app.windows.first().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "main window config missing")
+            })?;
+            tauri::WebviewWindowBuilder::from_config(app, window_config)?
+                .data_directory(webview_dir.clone())
+                .build()?;
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             desktop_status,
             get_settings,
