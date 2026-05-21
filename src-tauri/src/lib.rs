@@ -234,6 +234,7 @@ struct VideoItem {
     id: i64,
     title: String,
     name: String,
+    remote_path: String,
     rel_path: String,
     media_type: String,
     release_year: Option<i64>,
@@ -249,6 +250,7 @@ struct VideoItem {
 struct PlaybackVideo {
     id: i64,
     title: String,
+    remote_path: String,
     rel_path: String,
 }
 
@@ -256,6 +258,7 @@ struct PlaybackVideo {
 struct MetadataVideo {
     id: i64,
     name: String,
+    remote_path: String,
     rel_path: String,
 }
 
@@ -492,10 +495,13 @@ async fn list_videos(query: Option<String>, limit: Option<i64>) -> Result<VideoL
 fn list_videos_blocking(query: Option<String>, limit: Option<i64>) -> Result<VideoList, String> {
     let database = database_path();
     let conn = open_database()?;
+    let settings = load_settings(&conn).map_err(|error| error.to_string())?;
+    let remote_paths = configured_remote_paths(&settings);
     let query = query.unwrap_or_default();
     let query = query.trim();
     let limit = limit.unwrap_or(300).clamp(1, 1000);
     let searchable_fields = [
+        "remote_path",
         "name",
         "rel_path",
         "media_type",
@@ -514,19 +520,30 @@ fn list_videos_blocking(query: Option<String>, limit: Option<i64>) -> Result<Vid
         "CAST(season_number AS TEXT)",
         "CAST(episode_number AS TEXT)",
     ];
-    let (where_clause, bind_values) = if query.is_empty() {
-        (String::new(), Vec::new())
-    } else {
+    let mut filters = Vec::new();
+    let mut bind_values = Vec::new();
+    if !remote_paths.is_empty() {
+        let placeholders = std::iter::repeat("?")
+            .take(remote_paths.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        filters.push(format!("remote_path IN ({placeholders})"));
+        bind_values.extend(remote_paths.iter().cloned());
+    }
+    if !query.is_empty() {
         let pattern = format!("%{}%", query);
-        let filters = searchable_fields
+        let search_filter = searchable_fields
             .iter()
             .map(|field| format!("{field} LIKE ? COLLATE NOCASE"))
             .collect::<Vec<_>>()
             .join(" OR ");
-        (
-            format!(" WHERE {filters}"),
-            vec![pattern; searchable_fields.len()],
-        )
+        filters.push(format!("({search_filter})"));
+        bind_values.extend(vec![pattern; searchable_fields.len()]);
+    }
+    let where_clause = if filters.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", filters.join(" AND "))
     };
 
     let total_sql = format!("SELECT COUNT(*) FROM videos{where_clause}");
@@ -538,7 +555,7 @@ fn list_videos_blocking(query: Option<String>, limit: Option<i64>) -> Result<Vid
 
     let list_sql = format!(
         r#"
-        SELECT id, name, rel_path, media_type, parsed_title, display_title,
+        SELECT id, name, remote_path, rel_path, media_type, parsed_title, display_title,
                chinese_title, original_title, release_year, season_number,
                episode_number, episode_title, poster_url, overview,
                metadata_status, size
@@ -572,6 +589,7 @@ fn list_videos_blocking(query: Option<String>, limit: Option<i64>) -> Result<Vid
                 id: row.get("id")?,
                 title,
                 name,
+                remote_path: row.get("remote_path")?,
                 rel_path: row.get("rel_path")?,
                 media_type: row.get("media_type")?,
                 release_year: row.get("release_year")?,
@@ -609,26 +627,36 @@ fn scan_videos_blocking(settings: AppSettings) -> Result<ScanResult, String> {
     let conn = open_database()?;
     save_settings_to_db(&conn, &settings).map_err(|error| error.to_string())?;
     apply_external_proxy_settings(&settings);
+    let remote_paths = configured_remote_paths(&settings);
+    if remote_paths.is_empty() {
+        return Err("at least one remote path is required".to_string());
+    }
     let bridge_path = find_rclone_bridge(&project_dir()).ok_or_else(|| {
         "rclone_bridge.dll was not found. Run scripts/build-rclone-bridge.ps1.".to_string()
     })?;
     let config_path =
         CString::new(settings.config_path.clone()).map_err(|error| error.to_string())?;
-    let remote_path =
-        CString::new(settings.remote_path.clone()).map_err(|error| error.to_string())?;
-    let raw = call_rclone_list(
-        &bridge_path,
-        config_path.as_ptr(),
-        remote_path.as_ptr(),
-        10000,
-    )?;
-    let value: serde_json::Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
-    if let Some(error) = value.get("error").and_then(serde_json::Value::as_str) {
-        return Err(error.to_string());
+    let mut summary = empty_scan_result(remote_paths_summary(&remote_paths));
+    for remote_path in &remote_paths {
+        let remote_path_c =
+            CString::new(remote_path.as_str()).map_err(|error| error.to_string())?;
+        let raw = call_rclone_list(
+            &bridge_path,
+            config_path.as_ptr(),
+            remote_path_c.as_ptr(),
+            10000,
+        )?;
+        let value: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+        if let Some(error) = value.get("error").and_then(serde_json::Value::as_str) {
+            return Err(format!("{remote_path}: {error}"));
+        }
+        let listing: RcloneListResponse =
+            serde_json::from_value(value).map_err(|error| error.to_string())?;
+        let result = replace_scanned_videos(&conn, remote_path, listing)?;
+        merge_scan_result(&mut summary, result);
     }
-    let listing: RcloneListResponse =
-        serde_json::from_value(value).map_err(|error| error.to_string())?;
-    replace_scanned_videos(&conn, &settings.remote_path, listing)
+    Ok(summary)
 }
 
 #[tauri::command]
@@ -855,97 +883,148 @@ fn run_metadata_job(job_id: String, settings: AppSettings, full: bool) {
 fn scan_videos_job_blocking(job_id: &str, settings: AppSettings) -> Result<ScanResult, String> {
     let conn = open_database()?;
     save_settings_to_db(&conn, &settings).map_err(|error| error.to_string())?;
-    if settings.remote_path.trim().is_empty() {
-        return Err("remote path is required".to_string());
+    apply_external_proxy_settings(&settings);
+    let remote_paths = configured_remote_paths(&settings);
+    if remote_paths.is_empty() {
+        return Err("at least one remote path is required".to_string());
     }
-    ensure_scan_not_canceled(job_id)?;
-    update_scan_job(job_id, |job| {
-        job.phase = "rclone".to_string();
-        job.message = format!("正在调用 rclone 扫描：{}", settings.remote_path);
-        append_scan_log(job, &format!("rclone list {}", settings.remote_path));
-    })?;
 
     let bridge_path = find_rclone_bridge(&project_dir()).ok_or_else(|| {
         "rclone_bridge.dll was not found. Run scripts/build-rclone-bridge.ps1.".to_string()
     })?;
     let config_path =
         CString::new(settings.config_path.clone()).map_err(|error| error.to_string())?;
-    let remote_path =
-        CString::new(settings.remote_path.clone()).map_err(|error| error.to_string())?;
-    let task_id = start_rclone_list_task(
-        &bridge_path,
-        config_path.as_ptr(),
-        remote_path.as_ptr(),
-        10000,
-    )?;
-    update_scan_job(job_id, |job| {
-        job.bridge_task_id = Some(task_id.clone());
-    })?;
-    loop {
+    let total_paths = remote_paths.len();
+    let mut summary = empty_scan_result(remote_paths_summary(&remote_paths));
+
+    for (path_index, remote_path) in remote_paths.iter().enumerate() {
+        let path_number = path_index + 1;
         ensure_scan_not_canceled(job_id)?;
-        let progress = rclone_list_task_progress(&task_id)?;
         update_scan_job(job_id, |job| {
-            if job.status == "canceled" {
-                return;
-            }
             job.phase = "rclone".to_string();
-            job.done = progress.discovered;
-            job.total = 0;
-            job.percent = 0;
-            let truncated = if progress.truncated {
-                "，结果已截断"
-            } else {
-                ""
-            };
+            job.done = path_index;
+            job.total = total_paths;
+            job.percent = percent(path_index, total_paths);
+            job.message =
+                format!("正在调用 rclone 扫描 [{path_number}/{total_paths}]：{remote_path}");
+            append_scan_log(job, &format!("rclone list {remote_path}"));
+        })?;
+
+        let remote_path_c =
+            CString::new(remote_path.as_str()).map_err(|error| error.to_string())?;
+        let task_id = start_rclone_list_task(
+            &bridge_path,
+            config_path.as_ptr(),
+            remote_path_c.as_ptr(),
+            10000,
+        )?;
+        update_scan_job(job_id, |job| {
+            job.bridge_task_id = Some(task_id.clone());
+        })?;
+        loop {
+            ensure_scan_not_canceled(job_id)?;
+            let progress = rclone_list_task_progress(&task_id)?;
+            update_scan_job(job_id, |job| {
+                if job.status == "canceled" {
+                    return;
+                }
+                job.phase = "rclone".to_string();
+                job.done = progress.discovered;
+                job.total = 0;
+                job.percent = 0;
+                let truncated = if progress.truncated {
+                    "，结果已截断"
+                } else {
+                    ""
+                };
+                job.message = format!(
+                    "[{path_number}/{total_paths}] rclone 正在扫描：{}，已发现 {} 个文件，已接收 {} 项{}",
+                    remote_path, progress.discovered, progress.matched, truncated
+                );
+            })?;
+            match progress.status.as_str() {
+                "done" => break,
+                "error" => {
+                    return Err(if progress.error.is_empty() {
+                        format!("rclone scan failed: {remote_path}")
+                    } else {
+                        format!("{remote_path}: {}", progress.error)
+                    });
+                }
+                "canceled" | "canceling" => return Err("scan canceled".to_string()),
+                _ => thread::sleep(Duration::from_millis(300)),
+            }
+        }
+        let raw = rclone_list_task_result(&task_id)?;
+        update_scan_job(job_id, |job| {
+            job.bridge_task_id = None;
+        })?;
+        ensure_scan_not_canceled(job_id)?;
+        let value: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+        if let Some(error) = value.get("error").and_then(serde_json::Value::as_str) {
+            return Err(format!("{remote_path}: {error}"));
+        }
+        let listing: RcloneListResponse =
+            serde_json::from_value(value).map_err(|error| error.to_string())?;
+        update_scan_job(job_id, |job| {
+            job.phase = "index".to_string();
             job.message = format!(
-                "rclone 正在扫描，已发现 {} 个文件，已接收 {} 项{}",
-                progress.discovered, progress.matched, truncated
+                "[{path_number}/{total_paths}] rclone 返回 {} 个文件，正在写入 SQLite：{}",
+                listing.count, remote_path
+            );
+            job.done = 0;
+            job.total = listing.count;
+            job.percent = 0;
+            append_scan_log(
+                job,
+                &format!(
+                    "[{path_number}/{total_paths}] rclone 返回 {} 个文件：{remote_path}",
+                    listing.count
+                ),
             );
         })?;
-        match progress.status.as_str() {
-            "done" => break,
-            "error" => {
-                return Err(if progress.error.is_empty() {
-                    "rclone scan failed".to_string()
-                } else {
-                    progress.error
+        let result = replace_scanned_videos_with_progress(
+            &conn,
+            remote_path,
+            listing,
+            || is_scan_canceled(job_id),
+            |done, total| {
+                let _ = update_scan_job(job_id, |job| {
+                    job.phase = "index".to_string();
+                    job.message = format!(
+                        "[{path_number}/{total_paths}] 正在更新视频索引 {done}/{total}：{remote_path}"
+                    );
+                    job.done = done;
+                    job.total = total;
+                    job.percent = percent(done, total);
                 });
-            }
-            "canceled" | "canceling" => return Err("scan canceled".to_string()),
-            _ => thread::sleep(Duration::from_millis(300)),
-        }
+            },
+        )?;
+        update_scan_job(job_id, |job| {
+            append_scan_log(
+                job,
+                &format!(
+                    "[{path_number}/{total_paths}] 完成：{}，索引 {}，跳过 {}，移除 {}",
+                    remote_path, result.indexed, result.skipped, result.removed
+                ),
+            );
+        })?;
+        merge_scan_result(&mut summary, result);
     }
-    let raw = rclone_list_task_result(&task_id)?;
-    ensure_scan_not_canceled(job_id)?;
-    let value: serde_json::Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
-    if let Some(error) = value.get("error").and_then(serde_json::Value::as_str) {
-        return Err(error.to_string());
-    }
-    let listing: RcloneListResponse =
-        serde_json::from_value(value).map_err(|error| error.to_string())?;
+
     update_scan_job(job_id, |job| {
         job.phase = "index".to_string();
-        job.message = format!("rclone 返回 {} 个文件，正在写入 SQLite", listing.count);
-        job.done = 0;
-        job.total = listing.count;
-        job.percent = 0;
-        append_scan_log(job, &format!("rclone 返回 {} 个文件", listing.count));
+        job.done = total_paths;
+        job.total = total_paths;
+        job.percent = 100;
+        job.bridge_task_id = None;
+        job.message = format!(
+            "扫描完成：{} 个媒体库，索引 {} 个视频，跳过 {} 项",
+            total_paths, summary.indexed, summary.skipped
+        );
     })?;
-    replace_scanned_videos_with_progress(
-        &conn,
-        &settings.remote_path,
-        listing,
-        || is_scan_canceled(job_id),
-        |done, total| {
-            let _ = update_scan_job(job_id, |job| {
-                job.phase = "index".to_string();
-                job.message = format!("正在更新视频索引 {done}/{total}");
-                job.done = done;
-                job.total = total;
-                job.percent = percent(done, total);
-            });
-        },
-    )
+    Ok(summary)
 }
 
 fn metadata_job_blocking(
@@ -956,11 +1035,12 @@ fn metadata_job_blocking(
     let conn = open_database()?;
     save_settings_to_db(&conn, &settings).map_err(|error| error.to_string())?;
     apply_external_proxy_settings(&settings);
-    if settings.remote_path.trim().is_empty() {
-        return Err("remote path is required".to_string());
+    let remote_paths = configured_remote_paths(&settings);
+    if remote_paths.is_empty() {
+        return Err("at least one remote path is required".to_string());
     }
 
-    let videos = videos_for_metadata(&conn, &settings.remote_path, full)?;
+    let videos = videos_for_metadata_paths(&conn, &remote_paths, full)?;
     let total = videos.len();
     let config = metadata_config_from_settings(&settings);
     let worker_count = if total == 0 {
@@ -1140,7 +1220,7 @@ fn metadata_job_blocking(
     })?;
 
     Ok(ScanResult {
-        remote_path: settings.remote_path,
+        remote_path: remote_paths_summary(&remote_paths),
         scanned: 0,
         indexed: 0,
         skipped: 0,
@@ -1262,11 +1342,8 @@ fn play_video_blocking(id: i64) -> Result<PlayResult, String> {
     let conn = open_database()?;
     let settings = load_settings(&conn).map_err(|error| error.to_string())?;
     apply_external_proxy_settings(&settings);
-    if settings.remote_path.trim().is_empty() {
-        return Err("remote path is required before playback".to_string());
-    }
     let video = video_for_playback(&conn, id)?;
-    let stream = start_stream_server(&settings)?;
+    let stream = start_stream_server_for_remote(&settings, &video.remote_path)?;
     let url = format!(
         "{}/stream?path={}",
         stream.base_url.trim_end_matches('/'),
@@ -1291,8 +1368,8 @@ fn prepare_playback_blocking() -> Result<PlayerCommandResult, String> {
     let conn = open_database()?;
     let settings = load_settings(&conn).map_err(|error| error.to_string())?;
     apply_external_proxy_settings(&settings);
-    if !settings.remote_path.trim().is_empty() {
-        start_stream_server(&settings)?;
+    if let Some(remote_path) = configured_remote_paths(&settings).first() {
+        start_stream_server_for_remote(&settings, remote_path)?;
     }
     prepare_mpv_player()?;
     Ok(PlayerCommandResult {
@@ -1300,8 +1377,11 @@ fn prepare_playback_blocking() -> Result<PlayerCommandResult, String> {
     })
 }
 
-fn start_stream_server(settings: &AppSettings) -> Result<StreamServerResponse, String> {
-    if settings.remote_path.trim().is_empty() {
+fn start_stream_server_for_remote(
+    settings: &AppSettings,
+    remote_path: &str,
+) -> Result<StreamServerResponse, String> {
+    if remote_path.trim().is_empty() {
         return Err("remote path is required before playback".to_string());
     }
     let bridge_path = find_rclone_bridge(&project_dir()).ok_or_else(|| {
@@ -1309,8 +1389,7 @@ fn start_stream_server(settings: &AppSettings) -> Result<StreamServerResponse, S
     })?;
     let config_path =
         CString::new(settings.config_path.clone()).map_err(|error| error.to_string())?;
-    let remote_path =
-        CString::new(settings.remote_path.clone()).map_err(|error| error.to_string())?;
+    let remote_path = CString::new(remote_path.trim()).map_err(|error| error.to_string())?;
     let raw =
         call_rclone_start_stream_server(&bridge_path, config_path.as_ptr(), remote_path.as_ptr())?;
     let value: serde_json::Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
@@ -1690,6 +1769,31 @@ fn default_setting_value(key: &str) -> String {
     .to_string()
 }
 
+fn configured_remote_paths(settings: &AppSettings) -> Vec<String> {
+    parse_remote_paths(&settings.remote_path)
+}
+
+fn parse_remote_paths(value: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut paths = Vec::new();
+    for line in value.lines() {
+        let path = unquote_setting(line).trim();
+        if path.is_empty() || !seen.insert(path.to_string()) {
+            continue;
+        }
+        paths.push(path.to_string());
+    }
+    paths
+}
+
+fn remote_paths_summary(remote_paths: &[String]) -> String {
+    match remote_paths {
+        [] => String::new(),
+        [single] => single.clone(),
+        many => format!("{} paths: {}", many.len(), many.join(", ")),
+    }
+}
+
 fn setting_value(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
     let mut statement = conn.prepare("SELECT value FROM settings WHERE key = ?")?;
     let mut rows = statement.query([key])?;
@@ -1731,6 +1835,7 @@ fn save_settings_to_db(conn: &Connection, settings: &AppSettings) -> rusqlite::R
 
 fn saved_setting_value(key: &str, value: &str) -> String {
     match key {
+        "remote_path" => parse_remote_paths(value).join("\n"),
         "vfs_cache_dir" => relative_runtime_setting_value(value, DEFAULT_VFS_CACHE_DIR),
         _ => value.trim().to_string(),
     }
@@ -1921,6 +2026,31 @@ fn proxy_url(value: &str, default_scheme: &str) -> String {
     }
 }
 
+fn empty_scan_result(remote_path: String) -> ScanResult {
+    ScanResult {
+        remote_path,
+        scanned: 0,
+        indexed: 0,
+        skipped: 0,
+        removed: 0,
+        truncated: false,
+        metadata_total: 0,
+        metadata_done: 0,
+        metadata_failed: 0,
+    }
+}
+
+fn merge_scan_result(summary: &mut ScanResult, result: ScanResult) {
+    summary.scanned += result.scanned;
+    summary.indexed += result.indexed;
+    summary.skipped += result.skipped;
+    summary.removed += result.removed;
+    summary.truncated |= result.truncated;
+    summary.metadata_total += result.metadata_total;
+    summary.metadata_done += result.metadata_done;
+    summary.metadata_failed += result.metadata_failed;
+}
+
 fn replace_scanned_videos(
     conn: &Connection,
     remote_path: &str,
@@ -2017,7 +2147,7 @@ fn videos_for_metadata(
     };
     let sql = format!(
         r#"
-        SELECT id, name, rel_path
+        SELECT id, name, remote_path, rel_path
         FROM videos
         WHERE remote_path = ? {where_status}
         ORDER BY rel_path
@@ -2029,6 +2159,7 @@ fn videos_for_metadata(
             Ok(MetadataVideo {
                 id: row.get("id")?,
                 name: row.get("name")?,
+                remote_path: row.get("remote_path")?,
                 rel_path: row.get("rel_path")?,
             })
         })
@@ -2037,6 +2168,23 @@ fn videos_for_metadata(
     for row in rows {
         videos.push(row.map_err(|error| error.to_string())?);
     }
+    Ok(videos)
+}
+
+fn videos_for_metadata_paths(
+    conn: &Connection,
+    remote_paths: &[String],
+    full: bool,
+) -> Result<Vec<MetadataVideo>, String> {
+    let mut videos = Vec::new();
+    for remote_path in remote_paths {
+        videos.extend(videos_for_metadata(conn, remote_path, full)?);
+    }
+    videos.sort_by(|a, b| {
+        a.remote_path
+            .cmp(&b.remote_path)
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
     Ok(videos)
 }
 
@@ -2244,6 +2392,7 @@ fn parse_with_llm(
     }
     let prompt = serde_json::json!({
         "file_name": video.name,
+        "library_path": video.remote_path,
         "relative_path": video.rel_path,
         "path_title_candidates": path_title_candidates(video),
         "fallback_parse": fallback.clone(),
@@ -2806,6 +2955,7 @@ fn select_tmdb_candidate_with_tool_calls(
             "role": "user",
             "content": serde_json::json!({
                 "file_name": video.name,
+                "library_path": video.remote_path,
                 "relative_path": video.rel_path,
                 "parsed": parsed,
                 "path_title_candidates": path_title_candidates(video),
@@ -3604,7 +3754,7 @@ fn looks_like_bearer(value: &str) -> bool {
 fn video_for_playback(conn: &Connection, id: i64) -> Result<PlaybackVideo, String> {
     conn.query_row(
         r#"
-        SELECT id, rel_path, name, parsed_title, display_title, chinese_title, original_title
+        SELECT id, remote_path, rel_path, name, parsed_title, display_title, chinese_title, original_title
         FROM videos
         WHERE id = ?
         "#,
@@ -3624,6 +3774,7 @@ fn video_for_playback(conn: &Connection, id: i64) -> Result<PlaybackVideo, Strin
                     parsed_title.as_str(),
                     name.as_str(),
                 ]),
+                remote_path: row.get("remote_path")?,
                 rel_path: row.get("rel_path")?,
             })
         },

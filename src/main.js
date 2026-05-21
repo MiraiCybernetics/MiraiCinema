@@ -940,6 +940,11 @@ function hasMissingMetadata(video) {
   return String(video.metadata_status || "").trim().toLowerCase() !== "done";
 }
 
+function videoPathLabel(video) {
+  const relPath = video.rel_path || video.name || "";
+  return video.remote_path ? `${video.remote_path} / ${relPath}` : relPath;
+}
+
 function appendMarkedTitle(element, text, missingMetadata) {
   element.textContent = "";
   if (missingMetadata) {
@@ -1006,7 +1011,7 @@ function renderSingleVideo(video) {
 
   const path = document.createElement("p");
   path.className = "video-path";
-  path.textContent = video.rel_path || video.name;
+  path.textContent = videoPathLabel(video);
   body.appendChild(path);
 
   if (video.overview) {
@@ -1160,7 +1165,7 @@ function renderEpisodeRow(video) {
 
   const meta = document.createElement("div");
   meta.className = "episode-meta";
-  meta.textContent = `${formatBytes(video.size)} · ${video.rel_path || video.name}`;
+  meta.textContent = `${formatBytes(video.size)} · ${videoPathLabel(video)}`;
 
   row.append(label, meta, renderVideoActions(video));
   return row;

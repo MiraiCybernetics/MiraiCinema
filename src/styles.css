@@ -185,7 +185,8 @@ button:disabled {
   font-size: 13px;
 }
 
-.settings-fields input {
+.settings-fields input,
+.settings-fields textarea {
   width: 100%;
   border: 1px solid #3a352d;
   border-radius: 6px;
@@ -193,6 +194,11 @@ button:disabled {
   background: #121212;
   color: #f3f0ea;
   font: inherit;
+}
+
+.settings-fields textarea {
+  min-height: 116px;
+  resize: vertical;
 }
 
 .settings-fields .check-row {
