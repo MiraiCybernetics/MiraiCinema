@@ -3,7 +3,7 @@ use rusqlite::{params_from_iter, Connection};
 use serde::Serialize;
 use std::{
     env,
-    ffi::c_ulong,
+    ffi::{c_char, c_int, c_ulong, c_void, CStr},
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -201,25 +201,54 @@ fn probe_libmpv(project_dir: &Path) -> Probe {
         };
     };
 
-    let result = unsafe {
+    let result: Result<c_ulong, String> = (|| unsafe {
         type ApiVersion = unsafe extern "C" fn() -> c_ulong;
-        let library = Library::new(&path);
-        match library {
-            Ok(library) => {
-                let api_version: Result<Symbol<ApiVersion>, _> =
-                    library.get(b"mpv_client_api_version\0");
-                api_version.map(|func| func())
+        type Create = unsafe extern "C" fn() -> *mut c_void;
+        type Initialize = unsafe extern "C" fn(*mut c_void) -> c_int;
+        type TerminateDestroy = unsafe extern "C" fn(*mut c_void);
+        type ErrorString = unsafe extern "C" fn(c_int) -> *const c_char;
+
+        let library = Library::new(&path).map_err(|error| error.to_string())?;
+        let api_version: Symbol<ApiVersion> = library
+            .get(b"mpv_client_api_version\0")
+            .map_err(|error| error.to_string())?;
+        let create: Symbol<Create> = library
+            .get(b"mpv_create\0")
+            .map_err(|error| error.to_string())?;
+        let initialize: Symbol<Initialize> = library
+            .get(b"mpv_initialize\0")
+            .map_err(|error| error.to_string())?;
+        let terminate_destroy: Symbol<TerminateDestroy> = library
+            .get(b"mpv_terminate_destroy\0")
+            .map_err(|error| error.to_string())?;
+        let error_string: Symbol<ErrorString> = library
+            .get(b"mpv_error_string\0")
+            .map_err(|error| error.to_string())?;
+
+        let version = api_version();
+        let handle = create();
+        if handle.is_null() {
+            Err("mpv_create returned null".to_string())
+        } else {
+            let code = initialize(handle);
+            terminate_destroy(handle);
+            if code == 0 {
+                Ok(version)
+            } else {
+                let text = CStr::from_ptr(error_string(code))
+                    .to_string_lossy()
+                    .into_owned();
+                Err(format!("mpv_initialize failed: {text} ({code})"))
             }
-            Err(error) => Err(error),
         }
-    };
+    })();
 
     match result {
         Ok(version) => Probe {
             ok: true,
             label: "libmpv".to_string(),
             path: Some(display_path(&path)),
-            detail: format!("mpv client API version {}", version),
+            detail: format!("mpv client API version {}; core initialized", version),
         },
         Err(error) => Probe {
             ok: false,
