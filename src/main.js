@@ -175,6 +175,10 @@ function setPlayerInfo(status, title) {
   }
 }
 
+function errorMessage(error) {
+  return error?.message || String(error);
+}
+
 function playerSurfaceBounds(visible) {
   const rect = els.videoSurface.getBoundingClientRect();
   const scale = window.devicePixelRatio || 1;
@@ -592,6 +596,7 @@ async function playVideo(id, button) {
   button.disabled = true;
   els.scanState.textContent = "正在打开播放器";
   try {
+    els.videoSurface.scrollIntoView({ block: "center" });
     await syncPlayerSurface(true);
     const result = await tauriInvoke("play_video", { id });
     playerActive = true;
@@ -602,8 +607,9 @@ async function playVideo(id, button) {
   } catch (error) {
     playerActive = false;
     await syncPlayerSurface(false).catch(() => {});
-    els.scanState.textContent = error.message || String(error);
-    setPlayerInfo("播放失败", "");
+    const message = errorMessage(error);
+    els.scanState.textContent = message;
+    setPlayerInfo("播放失败", message);
   } finally {
     button.disabled = false;
   }

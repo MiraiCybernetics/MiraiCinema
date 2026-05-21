@@ -830,10 +830,6 @@ fn set_playback_surface(parent: isize, bounds: PlayerSurfaceBounds) -> Result<()
         .lock()
         .map_err(|_| "playback surface lock was poisoned".to_string())?;
 
-    if !bounds.visible && guard.is_none() {
-        return Ok(());
-    }
-
     let recreate = guard
         .as_ref()
         .map(|surface| surface.parent != parent)
