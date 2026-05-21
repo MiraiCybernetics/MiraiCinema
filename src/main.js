@@ -10,6 +10,8 @@ let playerFillWindow = false;
 let playerFullscreen = false;
 let runtimePreparePending = false;
 let runtimePrepared = false;
+let scanJobPolling = false;
+let pointerHold = null;
 
 const els = {
   subtitle: document.querySelector("#subtitle"),
@@ -39,6 +41,13 @@ const els = {
   saveSettingsBtn: document.querySelector("#saveSettingsBtn"),
   scanBtn: document.querySelector("#scanBtn"),
   scanState: document.querySelector("#scanState"),
+  scanJobPanel: document.querySelector("#scanJobPanel"),
+  scanJobTitle: document.querySelector("#scanJobTitle"),
+  scanJobPhase: document.querySelector("#scanJobPhase"),
+  scanJobPercent: document.querySelector("#scanJobPercent"),
+  scanJobProgress: document.querySelector("#scanJobProgress"),
+  scanJobLog: document.querySelector("#scanJobLog"),
+  cancelScanBtn: document.querySelector("#cancelScanBtn"),
   settingsState: document.querySelector("#settingsState"),
   libraryMeta: document.querySelector("#libraryMeta"),
   searchInput: document.querySelector("#searchInput"),
@@ -188,20 +197,97 @@ async function saveSettings() {
 async function scanVideos() {
   els.scanBtn.disabled = true;
   els.saveSettingsBtn.disabled = true;
-  els.scanState.textContent = "正在扫描";
+  els.scanState.textContent = "扫描任务已提交";
   try {
-    const result = await tauriInvoke("scan_videos", {
+    const snapshot = await tauriInvoke("start_scan_videos", {
       settings: settingsPayload(),
     });
-    const truncated = result.truncated ? "，结果已截断" : "";
-    els.scanState.textContent = `已索引 ${result.indexed} 个视频，跳过 ${result.skipped} 项，移除 ${result.removed} 项${truncated}`;
-    await loadVideos();
+    renderScanJob(snapshot);
+    await pollScanJobUntilDone();
   } catch (error) {
     els.scanState.textContent = error.message || String(error);
-  } finally {
-    els.scanBtn.disabled = false;
-    els.saveSettingsBtn.disabled = false;
+    setScanBusy(false);
   }
+}
+
+function setScanBusy(busy) {
+  els.scanBtn.disabled = busy;
+  els.saveSettingsBtn.disabled = busy;
+  els.cancelScanBtn.disabled = !busy;
+}
+
+function renderScanJob(snapshot) {
+  const job = snapshot?.job;
+  if (!job) {
+    els.scanJobPanel.classList.add("hidden");
+    setScanBusy(false);
+    return;
+  }
+
+  els.scanJobPanel.classList.remove("hidden");
+  els.scanJobTitle.textContent = job.title || "扫描进度";
+  els.scanJobPhase.textContent = job.message || job.phase || "";
+  const percent = Number(job.percent || 0);
+  els.scanJobProgress.value = percent;
+  els.scanJobPercent.textContent = job.total
+    ? `${percent}% (${job.done || 0}/${job.total})`
+    : job.status === "running" || job.status === "canceling"
+      ? "运行中"
+      : `${percent}%`;
+  els.scanJobLog.textContent = (job.logs || []).join("\n");
+  els.scanJobLog.scrollTop = els.scanJobLog.scrollHeight;
+  setScanBusy(job.status === "running" || job.status === "canceling");
+
+  if (job.status === "done") {
+    els.scanState.textContent = scanSummaryMessage(job.summary || {});
+  } else if (job.status === "error") {
+    els.scanState.textContent = job.message || "扫描任务失败";
+  } else if (job.status === "canceled") {
+    els.scanState.textContent = job.message || "扫描任务已终止";
+  } else {
+    els.scanState.textContent = job.message || "正在扫描";
+  }
+}
+
+async function pollScanJobUntilDone() {
+  if (scanJobPolling) {
+    return;
+  }
+  scanJobPolling = true;
+  try {
+    while (true) {
+      const snapshot = await tauriInvoke("scan_job_status");
+      renderScanJob(snapshot);
+      if (!snapshot.running) {
+        await loadVideos();
+        return;
+      }
+      await sleep(1000);
+    }
+  } finally {
+    scanJobPolling = false;
+  }
+}
+
+function scanSummaryMessage(result) {
+  const truncated = result.truncated ? "，结果已截断" : "";
+  return `已索引 ${result.indexed || 0} 个视频，跳过 ${result.skipped || 0} 项，移除 ${result.removed || 0} 项${truncated}`;
+}
+
+async function cancelScanJob() {
+  try {
+    const snapshot = await tauriInvoke("cancel_scan_job");
+    renderScanJob(snapshot);
+    pollScanJobUntilDone().catch((error) => {
+      els.scanState.textContent = error.message || String(error);
+    });
+  } catch (error) {
+    els.scanState.textContent = error.message || String(error);
+  }
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
 function mediaLabel(video) {
@@ -357,6 +443,19 @@ async function refreshPlayerState() {
 
 function errorMessage(error) {
   return error?.message || String(error);
+}
+
+function isTextEditingTarget(target) {
+  if (!target) {
+    return false;
+  }
+  const tag = target.tagName?.toLowerCase();
+  return (
+    tag === "input" ||
+    tag === "textarea" ||
+    tag === "select" ||
+    target.isContentEditable
+  );
 }
 
 function playerSurfaceBounds(visible) {
@@ -900,6 +999,7 @@ async function pausePlayer(paused) {
   }
   try {
     await tauriInvoke("player_pause", { paused });
+    playerPaused = paused;
     setPlayerInfo(paused ? "已暂停" : "正在播放", "");
   } catch (error) {
     els.scanState.textContent = error.message || String(error);
@@ -912,7 +1012,7 @@ async function seekPlayer(seconds) {
   }
   try {
     await tauriInvoke("player_seek", { seconds });
-    setPlayerInfo(seconds > 0 ? "快进 30 秒" : "后退 30 秒", "");
+    setPlayerInfo(seconds > 0 ? `快进 ${seconds} 秒` : `后退 ${Math.abs(seconds)} 秒`, "");
   } catch (error) {
     els.scanState.textContent = error.message || String(error);
   }
@@ -1031,6 +1131,7 @@ async function stopPlayer() {
   try {
     await tauriInvoke("player_stop");
     playerActive = false;
+    playerPaused = false;
     runtimePrepared = false;
     stopSurfaceTracking();
     stopPlayerStatePolling();
@@ -1045,6 +1146,140 @@ async function stopPlayer() {
     await syncPlayerSurface(false);
   } catch (error) {
     els.scanState.textContent = error.message || String(error);
+  }
+}
+
+async function togglePlayerFullscreen() {
+  if (!playerActive) {
+    return;
+  }
+  if (document.fullscreenElement) {
+    await document.exitFullscreen();
+  } else {
+    await els.videoSurface.requestFullscreen();
+  }
+  scheduleSurfaceSync();
+}
+
+async function toggleWindowFullscreen() {
+  await tauriInvoke("toggle_window_fullscreen");
+  scheduleSurfaceSync();
+}
+
+async function setPlayerSpeed(speed) {
+  if (!tauriInvoke || !playerActive) {
+    return;
+  }
+  await tauriInvoke("player_set_speed", { speed });
+}
+
+async function changePlayerVolume(delta) {
+  const next = Math.max(0, Math.min(150, Number(els.volumeSlider.value) + delta));
+  els.volumeSlider.value = String(next);
+  await setPlayerVolume();
+  setPlayerInfo(`音量 ${next}%`, "");
+}
+
+function startPointerHold(kind) {
+  if (!playerActive || pointerHold) {
+    return;
+  }
+
+  const startedAt = performance.now();
+  let lastSeekAt = startedAt;
+  let lastSpeed = 1;
+  pointerHold = { kind, frame: 0 };
+
+  const tick = async (now) => {
+    if (!pointerHold || pointerHold.kind !== kind) {
+      return;
+    }
+    if (kind === "speed") {
+      const elapsed = Math.max(0, now - startedAt);
+      const speed = Math.min(3, 1 + (elapsed / 1800) * 2);
+      if (Math.abs(speed - lastSpeed) >= 0.04 || speed === 3) {
+        lastSpeed = speed;
+        setPlayerSpeed(speed).catch((error) => {
+          els.scanState.textContent = errorMessage(error);
+        });
+        setPlayerInfo(`倍速 ${speed.toFixed(1)}x`, "");
+      }
+    } else if (kind === "rewind" && now - lastSeekAt >= 250) {
+      lastSeekAt = now;
+      seekPlayer(-1).catch((error) => {
+        els.scanState.textContent = errorMessage(error);
+      });
+    }
+    pointerHold.frame = window.requestAnimationFrame(tick);
+  };
+
+  pointerHold.frame = window.requestAnimationFrame(tick);
+}
+
+function stopPointerHold() {
+  if (!pointerHold) {
+    return;
+  }
+  window.cancelAnimationFrame(pointerHold.frame);
+  const wasSpeed = pointerHold.kind === "speed";
+  pointerHold = null;
+  if (wasSpeed && playerActive) {
+    setPlayerSpeed(1).catch((error) => {
+      els.scanState.textContent = errorMessage(error);
+    });
+    setPlayerInfo(playerPaused ? "已暂停" : "正在播放", "");
+  }
+}
+
+function handleSurfacePointerDown(event) {
+  if (event.button === 2) {
+    event.preventDefault();
+    startPointerHold("speed");
+  } else if (event.button === 0) {
+    startPointerHold("rewind");
+  }
+}
+
+function handlePlayerKeydown(event) {
+  if (isTextEditingTarget(event.target) || event.ctrlKey || event.altKey || event.metaKey) {
+    return;
+  }
+
+  const key = event.key.toLowerCase();
+  const activeKeys = new Set([" ", "arrowleft", "arrowright", "arrowup", "arrowdown", "f", "m", "f11"]);
+  if (!activeKeys.has(key)) {
+    return;
+  }
+  if (key === "f11") {
+    event.preventDefault();
+    toggleWindowFullscreen().catch((error) => {
+      els.scanState.textContent = errorMessage(error);
+    });
+    return;
+  }
+  if (!playerActive) {
+    return;
+  }
+
+  event.preventDefault();
+  if (key === " ") {
+    pausePlayer(!playerPaused);
+  } else if (key === "arrowleft") {
+    seekPlayer(-5);
+  } else if (key === "arrowright") {
+    seekPlayer(5);
+  } else if (key === "arrowup") {
+    changePlayerVolume(5);
+  } else if (key === "arrowdown") {
+    changePlayerVolume(-5);
+  } else if (key === "f") {
+    togglePlayerFullscreen().catch((error) => {
+      els.scanState.textContent = errorMessage(error);
+    });
+  } else if (key === "m") {
+    const next = Number(els.volumeSlider.value) > 0 ? 0 : 100;
+    els.volumeSlider.value = String(next);
+    setPlayerVolume().then(() => setPlayerInfo(next ? `音量 ${next}%` : "已静音", ""));
   }
 }
 
@@ -1072,6 +1307,7 @@ els.searchInput.addEventListener("input", () => {
 els.refreshBtn.addEventListener("click", refreshStatus);
 els.saveSettingsBtn.addEventListener("click", saveSettings);
 els.scanBtn.addEventListener("click", scanVideos);
+els.cancelScanBtn.addEventListener("click", cancelScanJob);
 for (const tab of els.pageTabs) {
   tab.addEventListener("click", () => setPage(tab.dataset.page));
 }
@@ -1107,6 +1343,15 @@ window.setTimeout(() => {
   loadVideos().catch((error) => {
     els.libraryMeta.textContent = error.message || String(error);
   });
+  tauriInvoke?.("scan_job_status")
+    .then((snapshot) => {
+      renderScanJob(snapshot);
+      if (snapshot.running) {
+        return pollScanJobUntilDone();
+      }
+      return undefined;
+    })
+    .catch(() => {});
 }, 0);
 window.setTimeout(refreshStatus, 160);
 window.setTimeout(() => {

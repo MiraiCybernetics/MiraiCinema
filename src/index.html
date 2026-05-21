@@ -98,6 +98,18 @@
             <button id="scanBtn" type="button">扫描视频</button>
             <span id="scanState">等待扫描</span>
           </div>
+          <section id="scanJobPanel" class="job-panel hidden" aria-label="扫描进度">
+            <div class="job-head">
+              <div>
+                <h3 id="scanJobTitle">扫描进度</h3>
+                <p id="scanJobPhase">等待任务</p>
+              </div>
+              <strong id="scanJobPercent">0%</strong>
+            </div>
+            <progress id="scanJobProgress" max="100" value="0"></progress>
+            <pre id="scanJobLog" class="job-log"></pre>
+            <button id="cancelScanBtn" type="button" class="secondary">终止任务</button>
+          </section>
         </section>
 
         <section class="settings-panel" aria-label="元数据设置">

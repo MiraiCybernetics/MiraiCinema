@@ -50,6 +50,21 @@ type listResponse struct {
 	Items      []listItem `json:"items"`
 }
 
+type listTaskStartResponse struct {
+	TaskID string `json:"task_id"`
+}
+
+type listTaskProgressResponse struct {
+	TaskID     string `json:"task_id"`
+	Status     string `json:"status"`
+	Phase      string `json:"phase"`
+	RemotePath string `json:"remote_path"`
+	Discovered int    `json:"discovered"`
+	Matched    int    `json:"matched"`
+	Truncated  bool   `json:"truncated"`
+	Error      string `json:"error,omitempty"`
+}
+
 type listItem struct {
 	Remote  string `json:"remote"`
 	Size    int64  `json:"size"`
@@ -69,14 +84,36 @@ type streamServer struct {
 	server     *http.Server
 }
 
+type listTask struct {
+	id         string
+	remotePath string
+	cancel     context.CancelFunc
+	done       chan struct{}
+
+	mu         sync.Mutex
+	status     string
+	phase      string
+	discovered int
+	matched    int
+	truncated  bool
+	result     *listResponse
+	err        string
+}
+
 var errLimitReached = errors.New("list limit reached")
 var serverState struct {
 	sync.Mutex
 	current *streamServer
 }
+var listTasks struct {
+	sync.Mutex
+	next    uint64
+	current map[string]*listTask
+}
 
 func init() {
 	configfile.Install()
+	listTasks.current = make(map[string]*listTask)
 }
 
 //export MiraiRcloneBridgeStatus
@@ -98,20 +135,130 @@ func MiraiRcloneBridgeStatus() *C.char {
 func MiraiRcloneListJson(configPath *C.char, remotePath *C.char, limit C.int) *C.char {
 	configValue := cString(configPath)
 	remoteValue := strings.TrimSpace(cString(remotePath))
-	if remoteValue == "" {
-		return jsonString(bridgeError{Error: "remote path is required"})
-	}
-	if err := setConfigPath(configValue); err != nil {
-		return jsonString(bridgeError{Error: err.Error()})
-	}
-
-	ctx := context.Background()
-	fsys, err := fs.NewFs(ctx, remoteValue)
+	result, err := listRemote(context.Background(), configValue, remoteValue, int(limit), nil)
 	if err != nil {
 		return jsonString(bridgeError{Error: err.Error()})
 	}
+	return jsonString(result)
+}
 
-	maxItems := int(limit)
+//export MiraiRcloneStartListTaskJson
+func MiraiRcloneStartListTaskJson(configPath *C.char, remotePath *C.char, limit C.int) *C.char {
+	configValue := cString(configPath)
+	remoteValue := strings.TrimSpace(cString(remotePath))
+	if remoteValue == "" {
+		return jsonString(bridgeError{Error: "remote path is required"})
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	task := newListTask(remoteValue, cancel)
+	registerListTask(task)
+
+	go func() {
+		defer close(task.done)
+		result, err := listRemote(ctx, configValue, remoteValue, int(limit), task)
+		task.mu.Lock()
+		defer task.mu.Unlock()
+		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				task.status = "canceled"
+				task.phase = "canceled"
+			} else {
+				task.status = "error"
+				task.phase = "error"
+				task.err = err.Error()
+			}
+			return
+		}
+		task.status = "done"
+		task.phase = "done"
+		task.result = &result
+		task.discovered = result.Count
+		task.matched = len(result.Items)
+		task.truncated = result.Truncated
+	}()
+
+	return jsonString(listTaskStartResponse{TaskID: task.id})
+}
+
+//export MiraiRcloneListTaskProgressJson
+func MiraiRcloneListTaskProgressJson(taskID *C.char) *C.char {
+	task, ok := findListTask(cString(taskID))
+	if !ok {
+		return jsonString(bridgeError{Error: "list task was not found"})
+	}
+	return jsonString(task.progress())
+}
+
+//export MiraiRcloneListTaskResultJson
+func MiraiRcloneListTaskResultJson(taskID *C.char) *C.char {
+	id := cString(taskID)
+	task, ok := findListTask(id)
+	if !ok {
+		return jsonString(bridgeError{Error: "list task was not found"})
+	}
+	select {
+	case <-task.done:
+	default:
+		return jsonString(bridgeError{Error: "list task is still running"})
+	}
+
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	if task.err != "" {
+		unregisterListTask(id)
+		return jsonString(bridgeError{Error: task.err})
+	}
+	if task.status == "canceled" {
+		unregisterListTask(id)
+		return jsonString(bridgeError{Error: "list task was canceled"})
+	}
+	if task.result == nil {
+		unregisterListTask(id)
+		return jsonString(bridgeError{Error: "list task did not produce a result"})
+	}
+	result := *task.result
+	unregisterListTask(id)
+	return jsonString(result)
+}
+
+//export MiraiRcloneCancelListTaskJson
+func MiraiRcloneCancelListTaskJson(taskID *C.char) *C.char {
+	task, ok := findListTask(cString(taskID))
+	if !ok {
+		return jsonString(bridgeError{Error: "list task was not found"})
+	}
+	task.cancel()
+	task.mu.Lock()
+	if task.status == "running" {
+		task.status = "canceling"
+		task.phase = "canceling"
+	}
+	task.mu.Unlock()
+	return jsonString(task.progress())
+}
+
+func listRemote(
+	ctx context.Context,
+	configValue string,
+	remoteValue string,
+	limit int,
+	task *listTask,
+) (listResponse, error) {
+	remoteValue = strings.TrimSpace(remoteValue)
+	if remoteValue == "" {
+		return listResponse{}, errors.New("remote path is required")
+	}
+	if err := setConfigPath(configValue); err != nil {
+		return listResponse{}, err
+	}
+
+	fsys, err := fs.NewFs(ctx, remoteValue)
+	if err != nil {
+		return listResponse{}, err
+	}
+
+	maxItems := limit
 	if maxItems <= 0 || maxItems > 10000 {
 		maxItems = 10000
 	}
@@ -121,28 +268,106 @@ func MiraiRcloneListJson(configPath *C.char, remotePath *C.char, limit C.int) *C
 		Items:      make([]listItem, 0, min(maxItems, 256)),
 	}
 	err = walk.ListR(ctx, fsys, "", true, -1, walk.ListObjects, func(entries fs.DirEntries) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		entries.ForObject(func(object fs.Object) {
 			if len(result.Items) >= maxItems {
 				result.Truncated = true
 				return
+			}
+			if task != nil {
+				task.recordObject(result.Truncated)
 			}
 			result.Items = append(result.Items, listItem{
 				Remote:  object.Remote(),
 				Size:    object.Size(),
 				ModTime: object.ModTime(ctx).UTC().Format(time.RFC3339Nano),
 			})
+			if task != nil {
+				task.recordMatch(len(result.Items), result.Truncated)
+			}
 		})
 		if len(result.Items) >= maxItems {
 			result.Truncated = true
+			if task != nil {
+				task.recordTruncated()
+			}
 			return errLimitReached
 		}
 		return nil
 	})
 	if err != nil && !errors.Is(err, errLimitReached) {
-		return jsonString(bridgeError{Error: err.Error()})
+		return listResponse{}, err
 	}
 	result.Count = len(result.Items)
-	return jsonString(result)
+	return result, nil
+}
+
+func newListTask(remotePath string, cancel context.CancelFunc) *listTask {
+	return &listTask{
+		remotePath: remotePath,
+		cancel:     cancel,
+		done:       make(chan struct{}),
+		status:     "running",
+		phase:      "listing",
+	}
+}
+
+func registerListTask(task *listTask) {
+	listTasks.Lock()
+	defer listTasks.Unlock()
+	listTasks.next++
+	task.id = fmt.Sprintf("list-%d-%d", time.Now().UnixNano(), listTasks.next)
+	listTasks.current[task.id] = task
+}
+
+func findListTask(id string) (*listTask, bool) {
+	listTasks.Lock()
+	defer listTasks.Unlock()
+	task, ok := listTasks.current[id]
+	return task, ok
+}
+
+func unregisterListTask(id string) {
+	listTasks.Lock()
+	defer listTasks.Unlock()
+	delete(listTasks.current, id)
+}
+
+func (task *listTask) recordObject(truncated bool) {
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	task.discovered++
+	task.truncated = truncated
+}
+
+func (task *listTask) recordMatch(count int, truncated bool) {
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	task.matched = count
+	task.truncated = truncated
+}
+
+func (task *listTask) recordTruncated() {
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	task.truncated = true
+}
+
+func (task *listTask) progress() listTaskProgressResponse {
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	return listTaskProgressResponse{
+		TaskID:     task.id,
+		Status:     task.status,
+		Phase:      task.phase,
+		RemotePath: task.remotePath,
+		Discovered: task.discovered,
+		Matched:    task.matched,
+		Truncated:  task.truncated,
+		Error:      task.err,
+	}
 }
 
 //export MiraiRcloneStartStreamServerJson
@@ -294,7 +519,7 @@ func contentType(remote string) string {
 }
 
 func setConfigPath(value string) error {
-	value = strings.TrimSpace(value)
+	value = trimPathQuotes(value)
 	if value == "" {
 		return nil
 	}
@@ -307,6 +532,18 @@ func setConfigPath(value string) error {
 	}
 	configfile.Install()
 	return nil
+}
+
+func trimPathQuotes(value string) string {
+	value = strings.TrimSpace(value)
+	if len(value) >= 2 {
+		first := value[0]
+		last := value[len(value)-1]
+		if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+			return strings.TrimSpace(value[1 : len(value)-1])
+		}
+	}
+	return value
 }
 
 func cString(value *C.char) string {

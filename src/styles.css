@@ -42,7 +42,7 @@ button:hover {
 }
 
 button:disabled {
-  cursor: wait;
+  cursor: not-allowed;
   opacity: 0.65;
 }
 
@@ -215,6 +215,69 @@ button:disabled {
 .settings-actions span {
   color: #999186;
   font-size: 13px;
+}
+
+.job-panel {
+  display: grid;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid #302d28;
+  border-radius: 8px;
+  background: #141412;
+}
+
+.job-panel.hidden {
+  display: none;
+}
+
+.job-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.job-head h3,
+.job-head p {
+  margin: 0;
+}
+
+.job-head h3 {
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.job-head p {
+  margin-top: 4px;
+  color: #ada69a;
+  font-size: 13px;
+}
+
+.job-head strong {
+  color: #fff4cf;
+  font-size: 18px;
+}
+
+.job-panel progress {
+  width: 100%;
+  height: 12px;
+  accent-color: #c9b57a;
+}
+
+.job-log {
+  min-height: 84px;
+  max-height: 180px;
+  margin: 0;
+  overflow: auto;
+  border: 1px solid #302d28;
+  border-radius: 6px;
+  padding: 10px;
+  background: #10100f;
+  color: #cbc3b7;
+  font-family: Consolas, "Cascadia Mono", monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
 }
 
 .settings-actions-bottom {
