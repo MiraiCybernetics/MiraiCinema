@@ -333,6 +333,17 @@ button:disabled {
   -webkit-line-clamp: 2;
 }
 
+.video-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.video-actions button {
+  padding: 7px 12px;
+}
+
 .empty-list {
   padding: 20px;
   background: #1a1a18;

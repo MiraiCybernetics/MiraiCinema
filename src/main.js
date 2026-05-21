@@ -196,8 +196,33 @@ function renderVideos(payload) {
       body.appendChild(overview);
     }
 
+    const actions = document.createElement("div");
+    actions.className = "video-actions";
+    const playBtn = document.createElement("button");
+    playBtn.type = "button";
+    playBtn.textContent = "播放";
+    playBtn.addEventListener("click", () => playVideo(video.id, playBtn));
+    actions.appendChild(playBtn);
+    body.appendChild(actions);
+
     item.appendChild(body);
     els.videoList.appendChild(item);
+  }
+}
+
+async function playVideo(id, button) {
+  if (!tauriInvoke) {
+    return;
+  }
+  button.disabled = true;
+  els.scanState.textContent = "正在打开播放器";
+  try {
+    const result = await tauriInvoke("play_video", { id });
+    els.scanState.textContent = `正在播放：${result.title}`;
+  } catch (error) {
+    els.scanState.textContent = error.message || String(error);
+  } finally {
+    button.disabled = false;
   }
 }
 

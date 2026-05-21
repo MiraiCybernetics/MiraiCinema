@@ -8,6 +8,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::{Mutex, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -55,6 +56,18 @@ struct ScanResult {
     truncated: bool,
 }
 
+#[derive(Serialize)]
+struct PlayResult {
+    id: i64,
+    title: String,
+    url: String,
+}
+
+#[derive(Deserialize)]
+struct StreamServerResponse {
+    base_url: String,
+}
+
 #[derive(Deserialize)]
 struct RcloneListResponse {
     #[serde(default)]
@@ -89,10 +102,30 @@ struct VideoItem {
     size: i64,
 }
 
+struct PlaybackVideo {
+    id: i64,
+    title: String,
+    rel_path: String,
+}
+
 const VIDEO_EXTENSIONS: &[&str] = &[
     ".3g2", ".3gp", ".avi", ".flv", ".m2ts", ".m4v", ".mkv", ".mov", ".mp4", ".mpeg", ".mpg",
     ".mts", ".ogm", ".ogv", ".rmvb", ".ts", ".vob", ".webm", ".wmv",
 ];
+
+type BridgeListJson = unsafe extern "C" fn(*const c_char, *const c_char, c_int) -> *mut c_char;
+type BridgeStartStreamServer = unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_char;
+type BridgeFreeString = unsafe extern "C" fn(*mut c_char);
+
+type MpvCreate = unsafe extern "C" fn() -> *mut c_void;
+type MpvInitialize = unsafe extern "C" fn(*mut c_void) -> c_int;
+type MpvTerminateDestroy = unsafe extern "C" fn(*mut c_void);
+type MpvSetOptionString = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int;
+type MpvCommand = unsafe extern "C" fn(*mut c_void, *const *const c_char) -> c_int;
+type MpvErrorString = unsafe extern "C" fn(c_int) -> *const c_char;
+
+static RCLONE_BRIDGE: OnceLock<Mutex<Option<RcloneBridgeRuntime>>> = OnceLock::new();
+static MPV_PLAYER: OnceLock<Mutex<Option<MpvPlayer>>> = OnceLock::new();
 
 #[tauri::command]
 fn desktop_status() -> DesktopStatus {
@@ -295,6 +328,40 @@ fn rclone_list(
     Ok(value)
 }
 
+#[tauri::command]
+fn play_video(id: i64) -> Result<PlayResult, String> {
+    let conn = open_database()?;
+    let settings = load_settings(&conn).map_err(|error| error.to_string())?;
+    if settings.remote_path.trim().is_empty() {
+        return Err("remote path is required before playback".to_string());
+    }
+    let video = video_for_playback(&conn, id)?;
+    let bridge_path = find_rclone_bridge(&project_dir()).ok_or_else(|| {
+        "rclone_bridge.dll was not found. Run scripts/build-rclone-bridge.ps1.".to_string()
+    })?;
+    let config_path = CString::new(settings.config_path).map_err(|error| error.to_string())?;
+    let remote_path = CString::new(settings.remote_path).map_err(|error| error.to_string())?;
+    let raw =
+        call_rclone_start_stream_server(&bridge_path, config_path.as_ptr(), remote_path.as_ptr())?;
+    let value: serde_json::Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+    if let Some(error) = value.get("error").and_then(serde_json::Value::as_str) {
+        return Err(error.to_string());
+    }
+    let stream: StreamServerResponse =
+        serde_json::from_value(value).map_err(|error| error.to_string())?;
+    let url = format!(
+        "{}/stream?path={}",
+        stream.base_url.trim_end_matches('/'),
+        encode_query_component(&video.rel_path)
+    );
+    play_url_with_mpv(&url)?;
+    Ok(PlayResult {
+        id: video.id,
+        title: video.title,
+        url,
+    })
+}
+
 fn open_database() -> Result<Connection, String> {
     let data_dir = project_dir().join("data");
     fs::create_dir_all(&data_dir).map_err(|error| error.to_string())?;
@@ -456,6 +523,39 @@ fn replace_scanned_videos(
     })
 }
 
+fn video_for_playback(conn: &Connection, id: i64) -> Result<PlaybackVideo, String> {
+    conn.query_row(
+        r#"
+        SELECT id, rel_path, name, parsed_title, display_title, chinese_title, original_title
+        FROM videos
+        WHERE id = ?
+        "#,
+        [id],
+        |row| {
+            let name: String = row.get("name")?;
+            let parsed_title: String = row.get("parsed_title")?;
+            let display_title: String = row.get("display_title")?;
+            let chinese_title: String = row.get("chinese_title")?;
+            let original_title: String = row.get("original_title")?;
+            Ok(PlaybackVideo {
+                id: row.get("id")?,
+                title: first_text([
+                    display_title.as_str(),
+                    chinese_title.as_str(),
+                    original_title.as_str(),
+                    parsed_title.as_str(),
+                    name.as_str(),
+                ]),
+                rel_path: row.get("rel_path")?,
+            })
+        },
+    )
+    .map_err(|error| match error {
+        rusqlite::Error::QueryReturnedNoRows => "video was not found".to_string(),
+        other => other.to_string(),
+    })
+}
+
 fn is_video_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     VIDEO_EXTENSIONS
@@ -602,6 +702,162 @@ fn find_libmpv(project_dir: &Path) -> Option<PathBuf> {
     find_command_path("libmpv-2.dll")
 }
 
+fn play_url_with_mpv(url: &str) -> Result<(), String> {
+    let path = find_libmpv(&project_dir())
+        .ok_or_else(|| "libmpv-2.dll was not found for playback".to_string())?;
+    let path = fs::canonicalize(&path).unwrap_or(path);
+    let mut guard = MPV_PLAYER
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .map_err(|_| "mpv player lock was poisoned".to_string())?;
+    let should_reload = guard
+        .as_ref()
+        .map(|player| player.path != path)
+        .unwrap_or(true);
+    if should_reload {
+        *guard = Some(MpvPlayer::new(path)?);
+    }
+    guard
+        .as_mut()
+        .ok_or_else(|| "mpv player failed to initialize".to_string())?
+        .load_url(url)
+}
+
+struct MpvPlayer {
+    path: PathBuf,
+    _library: Library,
+    handle: *mut c_void,
+    command: MpvCommand,
+    terminate_destroy: MpvTerminateDestroy,
+    error_string: MpvErrorString,
+}
+
+unsafe impl Send for MpvPlayer {}
+
+impl MpvPlayer {
+    fn new(path: PathBuf) -> Result<Self, String> {
+        unsafe {
+            let library = Library::new(&path).map_err(|error| error.to_string())?;
+            let create = *library
+                .get::<MpvCreate>(b"mpv_create\0")
+                .map_err(|error| error.to_string())?;
+            let initialize = *library
+                .get::<MpvInitialize>(b"mpv_initialize\0")
+                .map_err(|error| error.to_string())?;
+            let terminate_destroy = *library
+                .get::<MpvTerminateDestroy>(b"mpv_terminate_destroy\0")
+                .map_err(|error| error.to_string())?;
+            let set_option_string = *library
+                .get::<MpvSetOptionString>(b"mpv_set_option_string\0")
+                .map_err(|error| error.to_string())?;
+            let command = *library
+                .get::<MpvCommand>(b"mpv_command\0")
+                .map_err(|error| error.to_string())?;
+            let error_string = *library
+                .get::<MpvErrorString>(b"mpv_error_string\0")
+                .map_err(|error| error.to_string())?;
+
+            let handle = create();
+            if handle.is_null() {
+                return Err("mpv_create returned null".to_string());
+            }
+            for (name, value) in [
+                ("terminal", "no"),
+                ("idle", "yes"),
+                ("force-window", "yes"),
+                ("input-default-bindings", "yes"),
+                ("input-vo-keyboard", "yes"),
+                ("osc", "yes"),
+            ] {
+                if let Err(error) =
+                    set_mpv_option(handle, set_option_string, error_string, name, value)
+                {
+                    terminate_destroy(handle);
+                    return Err(error);
+                }
+            }
+            let code = initialize(handle);
+            if code < 0 {
+                let error = mpv_error(error_string, code);
+                terminate_destroy(handle);
+                return Err(format!("mpv_initialize failed: {error} ({code})"));
+            }
+            Ok(Self {
+                path,
+                _library: library,
+                handle,
+                command,
+                terminate_destroy,
+                error_string,
+            })
+        }
+    }
+
+    fn load_url(&mut self, url: &str) -> Result<(), String> {
+        let loadfile = CString::new("loadfile").map_err(|error| error.to_string())?;
+        let url = CString::new(url).map_err(|error| error.to_string())?;
+        let mode = CString::new("replace").map_err(|error| error.to_string())?;
+        let args = [
+            loadfile.as_ptr(),
+            url.as_ptr(),
+            mode.as_ptr(),
+            std::ptr::null(),
+        ];
+        let code = unsafe { (self.command)(self.handle, args.as_ptr()) };
+        if code < 0 {
+            Err(format!(
+                "mpv loadfile failed: {} ({code})",
+                self.error_text(code)
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn error_text(&self, code: c_int) -> String {
+        unsafe { mpv_error(self.error_string, code) }
+    }
+}
+
+impl Drop for MpvPlayer {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                (self.terminate_destroy)(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+unsafe fn set_mpv_option(
+    handle: *mut c_void,
+    set_option_string: MpvSetOptionString,
+    error_string: MpvErrorString,
+    name: &str,
+    value: &str,
+) -> Result<(), String> {
+    let name = CString::new(name).map_err(|error| error.to_string())?;
+    let value = CString::new(value).map_err(|error| error.to_string())?;
+    let code = set_option_string(handle, name.as_ptr(), value.as_ptr());
+    if code < 0 {
+        Err(format!(
+            "mpv option failed: {} ({code})",
+            mpv_error(error_string, code)
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+unsafe fn mpv_error(error_string: MpvErrorString, code: c_int) -> String {
+    let value = error_string(code);
+    if value.is_null() {
+        return "unknown mpv error".to_string();
+    }
+    CStr::from_ptr(value).to_string_lossy().into_owned()
+}
+
 fn probe_rclone_bridge(project_dir: &Path) -> Probe {
     let Some(path) = find_rclone_bridge(project_dir) else {
         return Probe {
@@ -656,26 +912,99 @@ fn call_rclone_list(
     remote_path: *const c_char,
     limit: i32,
 ) -> Result<String, String> {
-    unsafe {
-        type ListJson = unsafe extern "C" fn(*const c_char, *const c_char, c_int) -> *mut c_char;
-        type FreeString = unsafe extern "C" fn(*mut c_char);
+    with_rclone_bridge(bridge_path, |bridge| unsafe {
+        bridge.call_list(config_path, remote_path, limit)
+    })
+}
 
-        let library = Library::new(bridge_path).map_err(|error| error.to_string())?;
-        let list_json: Symbol<ListJson> = library
-            .get(b"MiraiRcloneListJson\0")
-            .map_err(|error| error.to_string())?;
-        let free_string: Symbol<FreeString> = library
-            .get(b"MiraiRcloneBridgeFreeString\0")
-            .map_err(|error| error.to_string())?;
+fn call_rclone_start_stream_server(
+    bridge_path: &Path,
+    config_path: *const c_char,
+    remote_path: *const c_char,
+) -> Result<String, String> {
+    with_rclone_bridge(bridge_path, |bridge| unsafe {
+        bridge.call_start_stream_server(config_path, remote_path)
+    })
+}
 
-        let value = list_json(config_path, remote_path, limit as c_int);
+struct RcloneBridgeRuntime {
+    path: PathBuf,
+    _library: Library,
+    list_json: BridgeListJson,
+    start_stream_server: BridgeStartStreamServer,
+    free_string: BridgeFreeString,
+}
+
+unsafe impl Send for RcloneBridgeRuntime {}
+
+impl RcloneBridgeRuntime {
+    unsafe fn load(path: PathBuf) -> Result<Self, String> {
+        let library = Library::new(&path).map_err(|error| error.to_string())?;
+        let list_json = *library
+            .get::<BridgeListJson>(b"MiraiRcloneListJson\0")
+            .map_err(|error| error.to_string())?;
+        let start_stream_server = *library
+            .get::<BridgeStartStreamServer>(b"MiraiRcloneStartStreamServerJson\0")
+            .map_err(|error| error.to_string())?;
+        let free_string = *library
+            .get::<BridgeFreeString>(b"MiraiRcloneBridgeFreeString\0")
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            path,
+            _library: library,
+            list_json,
+            start_stream_server,
+            free_string,
+        })
+    }
+
+    unsafe fn call_list(
+        &self,
+        config_path: *const c_char,
+        remote_path: *const c_char,
+        limit: i32,
+    ) -> Result<String, String> {
+        self.call_string((self.list_json)(config_path, remote_path, limit as c_int))
+    }
+
+    unsafe fn call_start_stream_server(
+        &self,
+        config_path: *const c_char,
+        remote_path: *const c_char,
+    ) -> Result<String, String> {
+        self.call_string((self.start_stream_server)(config_path, remote_path))
+    }
+
+    unsafe fn call_string(&self, value: *mut c_char) -> Result<String, String> {
         if value.is_null() {
-            return Err("MiraiRcloneListJson returned null".to_string());
+            return Err("rclone bridge returned null".to_string());
         }
         let raw = CStr::from_ptr(value).to_string_lossy().into_owned();
-        free_string(value);
+        (self.free_string)(value);
         Ok(raw)
     }
+}
+
+fn with_rclone_bridge<F, R>(bridge_path: &Path, action: F) -> Result<R, String>
+where
+    F: FnOnce(&RcloneBridgeRuntime) -> Result<R, String>,
+{
+    let path = fs::canonicalize(bridge_path).unwrap_or_else(|_| bridge_path.to_path_buf());
+    let mut guard = RCLONE_BRIDGE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .map_err(|_| "rclone bridge lock was poisoned".to_string())?;
+    let should_reload = guard
+        .as_ref()
+        .map(|runtime| runtime.path != path)
+        .unwrap_or(true);
+    if should_reload {
+        *guard = Some(unsafe { RcloneBridgeRuntime::load(path)? });
+    }
+    let runtime = guard
+        .as_ref()
+        .ok_or_else(|| "rclone bridge failed to load".to_string())?;
+    action(runtime)
 }
 
 fn rclone_bridge_detail(raw: &str) -> String {
@@ -824,6 +1153,19 @@ fn first_text<const N: usize>(values: [&str; N]) -> String {
         .to_string()
 }
 
+fn encode_query_component(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(*byte as char);
+            }
+            byte => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
 fn project_dir() -> PathBuf {
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     if cwd.join("src-tauri").is_dir() || cwd.join("data").join("miraicinema.db").is_file() {
@@ -853,7 +1195,8 @@ pub fn run() {
             save_settings,
             list_videos,
             scan_videos,
-            rclone_list
+            rclone_list,
+            play_video
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
