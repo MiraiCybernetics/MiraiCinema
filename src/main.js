@@ -862,6 +862,22 @@ function createPoster(video, className) {
   return poster;
 }
 
+function hasMissingMetadata(video) {
+  return String(video.metadata_status || "").trim().toLowerCase() !== "done";
+}
+
+function appendMarkedTitle(element, text, missingMetadata) {
+  element.textContent = "";
+  if (missingMetadata) {
+    const marker = document.createElement("span");
+    marker.className = "metadata-missing-dot";
+    marker.title = "元数据缺失或获取失败";
+    marker.setAttribute("aria-label", "元数据缺失或获取失败");
+    element.appendChild(marker);
+  }
+  element.appendChild(document.createTextNode(text));
+}
+
 function createPlayButton(video) {
   const playBtn = document.createElement("button");
   playBtn.type = "button";
@@ -906,7 +922,7 @@ function renderSingleVideo(video) {
   body.className = "video-body";
 
   const title = document.createElement("h3");
-  title.textContent = video.title;
+  appendMarkedTitle(title, video.title, hasMissingMetadata(video));
   body.appendChild(title);
 
   const meta = document.createElement("p");
@@ -957,7 +973,7 @@ function renderSeriesGroup(videos) {
   const titleWrap = document.createElement("div");
   titleWrap.className = "series-title";
   const title = document.createElement("h3");
-  title.textContent = seriesDisplayTitle(sorted);
+  appendMarkedTitle(title, seriesDisplayTitle(sorted), sorted.some(hasMissingMetadata));
   const meta = document.createElement("p");
   meta.className = "video-meta";
   meta.textContent = `${bySeason.size} 季 · ${sorted.length} 集`;
@@ -1062,7 +1078,11 @@ function renderEpisodeRow(video) {
   label.className = "episode-label";
   const episode = episodeFor(video);
   const episodeText = episode ? `E${String(episode).padStart(2, "0")}` : "Episode";
-  label.textContent = `${episodeText} ${video.episode_title || video.name || video.title}`;
+  appendMarkedTitle(
+    label,
+    `${episodeText} ${video.episode_title || video.name || video.title}`,
+    hasMissingMetadata(video),
+  );
 
   const meta = document.createElement("div");
   meta.className = "episode-meta";

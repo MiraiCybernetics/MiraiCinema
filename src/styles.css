@@ -616,6 +616,17 @@ body.player-window-fill .subtitle-loader {
   font-weight: 650;
 }
 
+.metadata-missing-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 8px;
+  border-radius: 999px;
+  background: #e35a5a;
+  box-shadow: 0 0 0 2px rgba(227, 90, 90, 0.14);
+  vertical-align: 1px;
+}
+
 .video-meta,
 .video-path,
 .video-overview {
