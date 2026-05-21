@@ -303,6 +303,13 @@ struct TmdbSelection {
     diagnostics: serde_json::Value,
 }
 
+struct LlmToolCall {
+    call_id: String,
+    name: String,
+    arguments: serde_json::Value,
+    raw: serde_json::Value,
+}
+
 struct MetadataUpdate {
     media_type: String,
     parsed_title: String,
@@ -2526,66 +2533,30 @@ fn search_tmdb(
     client: &Client,
     limiter: &RpmLimiter,
 ) -> TmdbLookup {
-    let queries = tmdb_query_terms(video, parsed);
-    if queries.is_empty() {
-        return TmdbLookup {
-            source: None,
-            diagnostics: serde_json::json!({
-                "status": "not_found",
-                "reason": "no usable search query",
-                "queries": [],
-                "candidate_count": 0,
-                "candidates": [],
-                "errors": [],
-            }),
-        };
-    }
-    let mut candidates = Vec::new();
-    let mut search_logs = Vec::new();
-    let mut errors = Vec::new();
-    for query in &queries {
-        for (kind, year) in tmdb_search_plan(parsed) {
-            let result = tmdb_search(kind, query, year, config, client);
-            if let Some(error) = result.error.clone() {
-                errors.push(error);
-            }
-            candidates.extend(result.candidates);
-            search_logs.push(result.log);
-        }
-    }
-    candidates = dedupe_tmdb_candidates(candidates);
-    let candidate_count = candidates.len();
-    let llm_selection =
-        select_tmdb_candidate_with_llm(video, parsed, &candidates, config, client, limiter);
-    let fallback_selection = if llm_selection.candidate.is_none() {
-        let fallback = pick_tmdb_candidate(&candidates, parsed);
-        serde_json::json!({
-            "method": "heuristic",
-            "selected": fallback.as_ref().map(slim_tmdb_candidate),
-            "reason": if fallback.is_some() { "heuristic accepted candidate" } else { "heuristic found no safe candidate" },
-        })
+    let tool_selection =
+        select_tmdb_candidate_with_tool_calls(video, parsed, config, client, limiter);
+    let fallback_selection = if tool_selection.candidate.is_none() {
+        search_tmdb_with_heuristics(video, parsed, config, client)
     } else {
-        serde_json::json!({
-            "method": "heuristic",
-            "skipped": true,
-            "reason": "LLM selected candidate",
-        })
+        TmdbSelection {
+            candidate: None,
+            diagnostics: serde_json::json!({
+                "method": "heuristic",
+                "skipped": true,
+                "reason": "LLM tool call selected candidate",
+            }),
+        }
     };
-    let best = llm_selection
+    let best = tool_selection
         .candidate
         .clone()
-        .or_else(|| pick_tmdb_candidate(&candidates, parsed));
+        .or_else(|| fallback_selection.candidate.clone());
     let mut diagnostics = serde_json::json!({
         "status": "not_found",
-        "queries": queries,
-        "searches": search_logs,
-        "candidate_count": candidate_count,
-        "candidates": candidates.iter().take(24).map(slim_tmdb_candidate).collect::<Vec<_>>(),
         "selection": {
-            "llm": llm_selection.diagnostics,
-            "fallback": fallback_selection,
+            "llm_tool_call": tool_selection.diagnostics,
+            "fallback": fallback_selection.diagnostics,
         },
-        "errors": errors,
     });
     let Some(best) = best else {
         return TmdbLookup {
@@ -2677,6 +2648,56 @@ fn search_tmdb(
     }
 }
 
+fn search_tmdb_with_heuristics(
+    video: &MetadataVideo,
+    parsed: &ParsedMetadata,
+    config: &MetadataConfig,
+    client: &Client,
+) -> TmdbSelection {
+    let queries = tmdb_query_terms(video, parsed);
+    if queries.is_empty() {
+        return TmdbSelection {
+            candidate: None,
+            diagnostics: serde_json::json!({
+                "method": "heuristic",
+                "reason": "no usable search query",
+                "queries": [],
+                "candidate_count": 0,
+                "candidates": [],
+                "errors": [],
+            }),
+        };
+    }
+    let mut candidates = Vec::new();
+    let mut search_logs = Vec::new();
+    let mut errors = Vec::new();
+    for query in &queries {
+        for (kind, year) in tmdb_search_plan(parsed) {
+            let result = tmdb_search(kind, query, year, config, client);
+            if let Some(error) = result.error.clone() {
+                errors.push(error);
+            }
+            candidates.extend(result.candidates);
+            search_logs.push(result.log);
+        }
+    }
+    candidates = dedupe_tmdb_candidates(candidates);
+    let selected = pick_tmdb_candidate(&candidates, parsed);
+    TmdbSelection {
+        candidate: selected.clone(),
+        diagnostics: serde_json::json!({
+            "method": "heuristic",
+            "queries": queries,
+            "searches": search_logs,
+            "candidate_count": candidates.len(),
+            "candidates": candidates.iter().take(24).map(slim_tmdb_candidate).collect::<Vec<_>>(),
+            "selected": selected.as_ref().map(slim_tmdb_candidate),
+            "reason": if selected.is_some() { "heuristic accepted candidate" } else { "heuristic found no safe candidate" },
+            "errors": errors,
+        }),
+    }
+}
+
 fn tmdb_query_terms(video: &MetadataVideo, parsed: &ParsedMetadata) -> Vec<String> {
     let mut terms = Vec::new();
     add_query_term(&mut terms, &parsed.chinese_title);
@@ -2759,112 +2780,308 @@ fn dedupe_tmdb_candidates(candidates: Vec<serde_json::Value>) -> Vec<serde_json:
     result
 }
 
-fn select_tmdb_candidate_with_llm(
+fn select_tmdb_candidate_with_tool_calls(
     video: &MetadataVideo,
     parsed: &ParsedMetadata,
-    candidates: &[serde_json::Value],
     config: &MetadataConfig,
     client: &Client,
     limiter: &RpmLimiter,
 ) -> TmdbSelection {
-    if candidates.is_empty() {
-        return TmdbSelection {
-            candidate: None,
-            diagnostics: serde_json::json!({
-                "method": "llm",
-                "skipped": true,
-                "reason": "no candidates",
-            }),
-        };
-    }
     if config.llm_api_key.trim().is_empty() {
         return TmdbSelection {
             candidate: None,
             diagnostics: serde_json::json!({
-                "method": "llm",
+                "method": "responses_tool_call",
                 "skipped": true,
                 "reason": "LLM API key is empty",
             }),
         };
     }
-    let candidate_payload = candidates
-        .iter()
-        .take(24)
-        .map(slim_tmdb_candidate)
-        .collect::<Vec<_>>();
-    let body = serde_json::json!({
-        "model": config.llm_model,
-        "input": [
-            {
-                "role": "system",
-                "content": "你是影视元数据匹配器。候选列表来自 TMDB 搜索工具。只返回 JSON 对象，不要解释。字段：selected_media_type(movie/tv/null), selected_id(number/null), confidence(0-1), reason。只能从候选列表选择，无法确认时 selected_id 为 null。优先匹配文件名、路径、剧集/电影类型、年份；不要被清晰度、字幕组、编码、发布组误导。"
-            },
-            {
-                "role": "user",
-                "content": serde_json::json!({
-                    "file_name": video.name,
-                    "relative_path": video.rel_path,
-                    "parsed": parsed,
-                    "tmdb_candidates": candidate_payload,
-                }).to_string()
+    let mut input = vec![
+        serde_json::json!({
+            "role": "system",
+            "content": "你是影视元数据匹配器。你必须通过 tmdb_search 工具搜索 TMDB，再只从工具返回的候选中选择最终条目。最终只返回 JSON 对象，不要解释。字段：selected_media_type(movie/tv/null), selected_id(number/null), confidence(0-1), reason。无法确认时 selected_id 为 null。优先匹配文件名、路径、剧集/电影类型、年份；不要被清晰度、字幕组、编码、发布组误导。"
+        }),
+        serde_json::json!({
+            "role": "user",
+            "content": serde_json::json!({
+                "file_name": video.name,
+                "relative_path": video.rel_path,
+                "parsed": parsed,
+                "path_title_candidates": path_title_candidates(video),
+                "suggested_queries": tmdb_query_terms(video, parsed),
+            }).to_string()
+        }),
+    ];
+    let tools = vec![tmdb_search_tool_definition()];
+    let mut tool_candidates = Vec::new();
+    let mut turns = Vec::new();
+    for turn in 0..=4 {
+        let body = serde_json::json!({
+            "model": config.llm_model,
+            "input": input,
+            "tools": tools,
+            "tool_choice": "auto",
+        });
+        let response = match post_llm_response(
+            config,
+            client,
+            limiter,
+            &body,
+            "select TMDB candidate",
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                return TmdbSelection {
+                    candidate: None,
+                    diagnostics: serde_json::json!({
+                        "method": "responses_tool_call",
+                        "error": error,
+                        "turns": turns,
+                        "candidates": dedupe_tmdb_candidates(tool_candidates).iter().take(24).map(slim_tmdb_candidate).collect::<Vec<_>>(),
+                    }),
+                };
             }
-        ]
-    });
-    let value = match post_llm_response(config, client, limiter, &body, "select TMDB candidate") {
-        Ok(value) => value,
-        Err(error) => {
-            return TmdbSelection {
-                candidate: None,
-                diagnostics: serde_json::json!({
-                    "method": "llm",
-                    "error": error,
-                }),
-            };
+        };
+        let calls = response_function_calls(&response);
+        turns.push(serde_json::json!({
+            "turn": turn,
+            "tool_call_count": calls.len(),
+            "output_text": truncate_text(&llm_response_text(&response), 500),
+        }));
+        if calls.is_empty() {
+            return selection_from_llm_final_response(response, tool_candidates, turns);
         }
-    };
-    let text = llm_response_text(&value);
+        append_response_output_items(&mut input, &response);
+        for call in calls {
+            let (new_candidates, output) =
+                execute_tmdb_search_tool(&call.arguments, config, client);
+            tool_candidates.extend(new_candidates);
+            turns.push(serde_json::json!({
+                "tool": call.name,
+                "call_id": call.call_id,
+                "arguments": call.arguments,
+                "raw": call.raw,
+                "output": output,
+            }));
+            input.push(serde_json::json!({
+                "type": "function_call_output",
+                "call_id": call.call_id,
+                "output": output.to_string(),
+            }));
+        }
+    }
+    TmdbSelection {
+        candidate: None,
+        diagnostics: serde_json::json!({
+            "method": "responses_tool_call",
+            "error": "tool-call loop exceeded max turns",
+            "turns": turns,
+            "candidates": dedupe_tmdb_candidates(tool_candidates).iter().take(24).map(slim_tmdb_candidate).collect::<Vec<_>>(),
+        }),
+    }
+}
+
+fn selection_from_llm_final_response(
+    response: serde_json::Value,
+    candidates: Vec<serde_json::Value>,
+    turns: Vec<serde_json::Value>,
+) -> TmdbSelection {
+    let candidates = dedupe_tmdb_candidates(candidates);
+    let text = llm_response_text(&response);
     let Some(selection) = parse_json_object(&text) else {
         return TmdbSelection {
             candidate: None,
             diagnostics: serde_json::json!({
-                "method": "llm",
-                "error": format!("LLM selection returned non-JSON output: {}", truncate_text(&text, 300)),
+                "method": "responses_tool_call",
+                "error": format!("LLM final response was not JSON: {}", truncate_text(&text, 500)),
+                "turns": turns,
+                "candidates": candidates.iter().take(24).map(slim_tmdb_candidate).collect::<Vec<_>>(),
             }),
         };
     };
-    let selected_id = selection.get("selected_id").and_then(|value| {
-        value
-            .as_i64()
-            .or_else(|| value.as_str()?.parse::<i64>().ok())
-    });
-    let selected_kind = selection
-        .get("selected_media_type")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
+    let selected = selected_tmdb_candidate_from_value(&selection, &candidates);
     let confidence = selection
         .get("confidence")
         .and_then(serde_json::Value::as_f64)
         .unwrap_or(0.0);
-    let candidate = selected_id.and_then(|id| {
-        candidates.iter().find(|candidate| {
-            candidate.get("id").and_then(serde_json::Value::as_i64) == Some(id)
+    let accepted = selected.is_some() && confidence >= 0.35;
+    TmdbSelection {
+        candidate: if accepted { selected.clone() } else { None },
+        diagnostics: serde_json::json!({
+            "method": "responses_tool_call",
+            "raw": selection,
+            "accepted": accepted,
+            "matched_candidate": selected.as_ref().map(slim_tmdb_candidate),
+            "turns": turns,
+            "candidate_count": candidates.len(),
+            "candidates": candidates.iter().take(24).map(slim_tmdb_candidate).collect::<Vec<_>>(),
+        }),
+    }
+}
+
+fn selected_tmdb_candidate_from_value(
+    selection: &serde_json::Value,
+    candidates: &[serde_json::Value],
+) -> Option<serde_json::Value> {
+    let selected_id = selection.get("selected_id").and_then(|value| {
+        value
+            .as_i64()
+            .or_else(|| value.as_str()?.parse::<i64>().ok())
+    })?;
+    let selected_kind = selection
+        .get("selected_media_type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    candidates
+        .iter()
+        .find(|candidate| {
+            candidate.get("id").and_then(serde_json::Value::as_i64) == Some(selected_id)
                 && (selected_kind.is_empty()
                     || candidate
                         .get("media_type")
                         .and_then(serde_json::Value::as_str)
                         == Some(selected_kind))
         })
-    });
-    let accepted = confidence >= 0.35;
-    TmdbSelection {
-        candidate: if accepted { candidate.cloned() } else { None },
-        diagnostics: serde_json::json!({
-            "method": "llm",
-            "raw": selection,
-            "accepted": accepted && candidate.is_some(),
-            "matched_candidate": candidate.map(slim_tmdb_candidate),
-        }),
+        .cloned()
+}
+
+fn tmdb_search_tool_definition() -> serde_json::Value {
+    serde_json::json!({
+        "type": "function",
+        "name": "tmdb_search",
+        "description": "Search TMDB for movie or TV candidates. Use this before selecting metadata for a local media file.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Movie or TV title to search. Use clean Chinese, English, original, or path-derived titles only."
+                },
+                "media_type": {
+                    "type": "string",
+                    "enum": ["movie", "tv", "multi"],
+                    "description": "Which TMDB search endpoint to use. Use multi if unsure."
+                },
+                "year": {
+                    "type": "integer",
+                    "description": "Optional release year or first-air year when known."
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum candidates to return, 1 to 10."
+                }
+            },
+            "required": ["query"]
+        }
+    })
+}
+
+fn response_function_calls(response: &serde_json::Value) -> Vec<LlmToolCall> {
+    response
+        .get("output")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            item.get("type").and_then(serde_json::Value::as_str) == Some("function_call")
+        })
+        .filter_map(|item| {
+            let name = item.get("name")?.as_str()?.to_string();
+            let call_id = item.get("call_id")?.as_str()?.to_string();
+            let arguments = match item.get("arguments") {
+                Some(value) if value.is_object() => value.clone(),
+                Some(value) => parse_json_object(value.as_str().unwrap_or_default())
+                    .unwrap_or_else(|| serde_json::json!({})),
+                None => serde_json::json!({}),
+            };
+            Some(LlmToolCall {
+                call_id,
+                name,
+                arguments,
+                raw: item.clone(),
+            })
+        })
+        .collect()
+}
+
+fn append_response_output_items(input: &mut Vec<serde_json::Value>, response: &serde_json::Value) {
+    if let Some(items) = response.get("output").and_then(serde_json::Value::as_array) {
+        input.extend(items.iter().cloned());
     }
+}
+
+fn execute_tmdb_search_tool(
+    arguments: &serde_json::Value,
+    config: &MetadataConfig,
+    client: &Client,
+) -> (Vec<serde_json::Value>, serde_json::Value) {
+    let query = arguments
+        .get("query")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if query.is_empty() {
+        return (
+            Vec::new(),
+            serde_json::json!({
+                "status": "error",
+                "error": "query is required",
+                "candidates": [],
+            }),
+        );
+    }
+    let media_type = arguments
+        .get("media_type")
+        .or_else(|| arguments.get("kind"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("multi");
+    let year = arguments.get("year").and_then(|value| {
+        value
+            .as_i64()
+            .or_else(|| value.as_str()?.trim().parse::<i64>().ok())
+    });
+    let limit = arguments
+        .get("limit")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(8)
+        .clamp(1, 10) as usize;
+    let plan = match media_type {
+        "movie" => vec![("movie", year)],
+        "tv" => vec![("tv", year)],
+        _ => vec![("movie", year), ("tv", year)],
+    };
+    let mut candidates = Vec::new();
+    let mut searches = Vec::new();
+    let mut errors = Vec::new();
+    for (kind, year) in plan {
+        let result = tmdb_search(kind, &query, year, config, client);
+        if let Some(error) = result.error.clone() {
+            errors.push(error);
+        }
+        candidates.extend(result.candidates);
+        searches.push(result.log);
+    }
+    candidates = dedupe_tmdb_candidates(candidates);
+    let output_candidates = candidates
+        .iter()
+        .take(limit)
+        .map(slim_tmdb_candidate)
+        .collect::<Vec<_>>();
+    (
+        candidates,
+        serde_json::json!({
+            "status": if errors.is_empty() { "ok" } else { "partial_error" },
+            "query": query,
+            "media_type": media_type,
+            "year": year,
+            "candidate_count": output_candidates.len(),
+            "candidates": output_candidates,
+            "searches": searches,
+            "errors": errors,
+        }),
+    )
 }
 
 fn tmdb_search(
