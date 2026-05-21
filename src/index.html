@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>MiraiCinema</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main class="app-shell">
+      <header class="topbar">
+        <div>
+          <h1>MiraiCinema</h1>
+          <p id="subtitle">Tauri 桌面播放器</p>
+        </div>
+        <button id="refreshBtn" type="button">重新检测</button>
+      </header>
+
+      <section class="status-grid" aria-label="运行环境">
+        <article class="status-card" id="libmpvCard">
+          <span class="status-dot"></span>
+          <div>
+            <h2>libmpv</h2>
+            <p class="detail">等待检测</p>
+            <p class="path"></p>
+          </div>
+        </article>
+
+        <article class="status-card" id="rcloneCard">
+          <span class="status-dot"></span>
+          <div>
+            <h2>rclone</h2>
+            <p class="detail">等待检测</p>
+            <p class="path"></p>
+          </div>
+        </article>
+
+        <article class="status-card" id="goCard">
+          <span class="status-dot"></span>
+          <div>
+            <h2>Go</h2>
+            <p class="detail">等待检测</p>
+            <p class="path"></p>
+          </div>
+        </article>
+      </section>
+
+      <section class="workspace">
+        <div class="panel">
+          <div class="panel-title">
+            <h2>本地路径</h2>
+          </div>
+          <dl class="path-list">
+            <div>
+              <dt>项目目录</dt>
+              <dd id="projectDir">-</dd>
+            </div>
+            <div>
+              <dt>数据目录</dt>
+              <dd id="dataDir">-</dd>
+            </div>
+          </dl>
+        </div>
+
+        <div class="panel">
+          <div class="panel-title">
+            <h2>重构状态</h2>
+          </div>
+          <ul id="notes" class="notes"></ul>
+        </div>
+      </section>
+
+      <section class="player-surface" aria-label="播放器">
+        <div class="empty-player">
+          <strong>播放引擎未挂载</strong>
+          <span>下一步会把 libmpv 渲染面板接入这个区域。</span>
+        </div>
+      </section>
+    </main>
+    <script src="./main.js"></script>
+  </body>
+</html>

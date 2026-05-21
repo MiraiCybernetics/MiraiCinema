@@ -2,3 +2,8 @@ data/
 __pycache__/
 *.pyc
 .env
+node_modules/
+dist/
+src-tauri/target/
+mpv-dev-*/
+mpv-dev-*.7z
