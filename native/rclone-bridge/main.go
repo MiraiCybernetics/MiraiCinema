@@ -28,9 +28,14 @@ import (
 	"github.com/rclone/rclone/fs/config/configfile"
 	"github.com/rclone/rclone/fs/fshttp"
 	"github.com/rclone/rclone/fs/walk"
+	"github.com/rclone/rclone/vfs"
+	"github.com/rclone/rclone/vfs/vfscommon"
 )
 
 const bridgeVersion = "0.1.0"
+const defaultStreamVFSCacheMaxSize = "64G"
+const defaultStreamVFSCacheMaxAge = "24h"
+const streamSeekCancelDistance int64 = 128 * int64(fs.Mebi)
 
 type bridgeStatus struct {
 	BridgeVersion string `json:"bridge_version"`
@@ -88,10 +93,18 @@ type transferStatsResponse struct {
 }
 
 type streamServer struct {
-	configPath string
-	remotePath string
-	baseURL    string
-	server     *http.Server
+	configPath   string
+	remotePath   string
+	cacheDir     string
+	cacheMaxSize string
+	cacheMaxAge  string
+	baseURL      string
+	server       *http.Server
+	vfsys        *vfs.VFS
+
+	streamMu      sync.Mutex
+	nextStreamID  uint64
+	activeStreams map[uint64]*activeStream
 }
 
 type transferStatsState struct {
@@ -108,6 +121,18 @@ type transferStatsState struct {
 
 type trackedReadCloser struct {
 	io.ReadCloser
+}
+
+type vfsReadCloser struct {
+	stream *activeStream
+}
+
+type activeStream struct {
+	id     uint64
+	remote string
+	start  int64
+	handle vfs.Handle
+	once   sync.Once
 }
 
 type listTask struct {
@@ -367,6 +392,25 @@ func unregisterListTask(id string) {
 	delete(listTasks.current, id)
 }
 
+func cancelAllListTasks() {
+	listTasks.Lock()
+	tasks := make([]*listTask, 0, len(listTasks.current))
+	for _, task := range listTasks.current {
+		tasks = append(tasks, task)
+	}
+	listTasks.Unlock()
+
+	for _, task := range tasks {
+		task.cancel()
+		task.mu.Lock()
+		if task.status == "running" {
+			task.status = "canceling"
+			task.phase = "canceling"
+		}
+		task.mu.Unlock()
+	}
+}
+
 func (task *listTask) recordObject(truncated bool) {
 	task.mu.Lock()
 	defer task.mu.Unlock()
@@ -403,55 +447,77 @@ func (task *listTask) progress() listTaskProgressResponse {
 }
 
 //export MiraiRcloneStartStreamServerJson
-func MiraiRcloneStartStreamServerJson(configPath *C.char, remotePath *C.char) *C.char {
+func MiraiRcloneStartStreamServerJson(configPath *C.char, remotePath *C.char, cacheDir *C.char, cacheMaxSize *C.char, cacheMaxAge *C.char) *C.char {
 	configValue := cString(configPath)
 	remoteValue := strings.TrimSpace(cString(remotePath))
+	cacheDirValue := trimPathQuotes(cString(cacheDir))
+	cacheMaxSizeValue := strings.TrimSpace(cString(cacheMaxSize))
+	cacheMaxAgeValue := strings.TrimSpace(cString(cacheMaxAge))
 	if remoteValue == "" {
 		return jsonString(bridgeError{Error: "remote path is required"})
 	}
 	if err := setConfigPath(configValue); err != nil {
 		return jsonString(bridgeError{Error: err.Error()})
 	}
+	if err := setCacheDir(cacheDirValue); err != nil {
+		return jsonString(bridgeError{Error: err.Error()})
+	}
+	configKey := config.GetConfigPath()
+	cacheKey := config.GetCacheDir()
+	serverState.Lock()
+	if serverState.current != nil &&
+		serverState.current.configPath == configKey &&
+		serverState.current.remotePath == remoteValue &&
+		serverState.current.cacheDir == cacheKey &&
+		serverState.current.cacheMaxSize == cacheMaxSizeValue &&
+		serverState.current.cacheMaxAge == cacheMaxAgeValue {
+		baseURL := serverState.current.baseURL
+		serverState.Unlock()
+		return jsonString(streamResponse{
+			BaseURL:    baseURL,
+			ConfigPath: configKey,
+			RemotePath: remoteValue,
+		})
+	}
+	serverState.Unlock()
+
 	ctx := context.Background()
 	fsys, err := fs.NewFs(ctx, remoteValue)
 	if err != nil {
 		return jsonString(bridgeError{Error: err.Error()})
 	}
-
-	configKey := config.GetConfigPath()
-	serverState.Lock()
-	defer serverState.Unlock()
-	if serverState.current != nil &&
-		serverState.current.configPath == configKey &&
-		serverState.current.remotePath == remoteValue {
-		return jsonString(streamResponse{
-			BaseURL:    serverState.current.baseURL,
-			ConfigPath: configKey,
-			RemotePath: remoteValue,
-		})
+	vfsOpt, err := streamVFSOptions(cacheMaxSizeValue, cacheMaxAgeValue)
+	if err != nil {
+		return jsonString(bridgeError{Error: err.Error()})
 	}
-	if serverState.current != nil {
-		_ = serverState.current.server.Close()
-		serverState.current = nil
-	}
+	vfsys := vfs.New(fsys, &vfsOpt)
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return jsonString(bridgeError{Error: err.Error()})
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/stream", func(w http.ResponseWriter, r *http.Request) {
-		serveObject(ctx, fsys, w, r)
-	})
-	server := &http.Server{Handler: mux}
 	baseURL := "http://" + listener.Addr().String()
 	current := &streamServer{
-		configPath: configKey,
-		remotePath: remoteValue,
-		baseURL:    baseURL,
-		server:     server,
+		configPath:   configKey,
+		remotePath:   remoteValue,
+		cacheDir:     cacheKey,
+		cacheMaxSize: cacheMaxSizeValue,
+		cacheMaxAge:  cacheMaxAgeValue,
+		baseURL:      baseURL,
+		vfsys:        vfsys,
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/stream", func(w http.ResponseWriter, r *http.Request) {
+		serveObject(current, w, r)
+	})
+	server := &http.Server{Handler: mux}
+	current.server = server
+	serverState.Lock()
+	if serverState.current != nil {
+		serverState.current.close()
 	}
 	serverState.current = current
+	serverState.Unlock()
 	go func() {
 		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			fs.Errorf(nil, "MiraiCinema stream server stopped: %v", err)
@@ -466,9 +532,11 @@ func MiraiRcloneStartStreamServerJson(configPath *C.char, remotePath *C.char) *C
 
 //export MiraiRcloneResetJson
 func MiraiRcloneResetJson() *C.char {
+	cancelAllListTasks()
+
 	serverState.Lock()
 	if serverState.current != nil {
-		_ = serverState.current.server.Close()
+		serverState.current.close()
 		serverState.current = nil
 	}
 	serverState.Unlock()
@@ -489,21 +557,31 @@ func MiraiRcloneBridgeFreeString(value *C.char) {
 	C.free(unsafe.Pointer(value))
 }
 
-func serveObject(ctx context.Context, fsys fs.Fs, w http.ResponseWriter, r *http.Request) {
+func serveObject(server *streamServer, w http.ResponseWriter, r *http.Request) {
 	remote := strings.TrimPrefix(r.URL.Query().Get("path"), "/")
 	if remote == "" {
 		http.Error(w, "path is required", http.StatusBadRequest)
 		return
 	}
-	object, err := fsys.NewObject(ctx, remote)
+	handle, err := server.vfsys.Open(remote)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	closeHandle := true
+	defer func() {
+		if closeHandle {
+			_ = handle.Close()
+		}
+	}()
+	info, err := handle.Stat()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
 	}
 
-	size := object.Size()
+	size := info.Size()
 	rangeHeader := r.Header.Get("Range")
-	var options []fs.OpenOption
 	status := http.StatusOK
 	start := int64(0)
 	end := size - 1
@@ -528,8 +606,13 @@ func serveObject(ctx context.Context, fsys fs.Fs, w http.ResponseWriter, r *http
 			http.Error(w, "range not satisfiable", http.StatusRequestedRangeNotSatisfiable)
 			return
 		}
-		options = append(options, rangeOption)
 		status = http.StatusPartialContent
+	}
+	if start > 0 {
+		if _, err := handle.Seek(start, io.SeekStart); err != nil {
+			http.Error(w, err.Error(), http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
 	}
 
 	contentLength := size
@@ -545,17 +628,35 @@ func serveObject(ctx context.Context, fsys fs.Fs, w http.ResponseWriter, r *http
 		return
 	}
 
-	reader, err := object.Open(ctx, options...)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
-	}
+	stream := server.registerStream(remote, start, handle)
+	closeHandle = false
 	transferStats.begin(remote)
-	reader = trackedReadCloser{ReadCloser: reader}
-	defer reader.Close()
+	reader := trackedReadCloser{ReadCloser: vfsReadCloser{stream: stream}}
+	defer func() {
+		_ = reader.Close()
+		server.unregisterStream(stream)
+	}()
 
 	w.WriteHeader(status)
-	_, _ = io.Copy(w, reader)
+	if status == http.StatusPartialContent {
+		_, _ = io.CopyN(w, reader, contentLength)
+	} else {
+		_, _ = io.Copy(w, reader)
+	}
+}
+
+func (reader vfsReadCloser) Close() error {
+	if reader.stream == nil {
+		return nil
+	}
+	return reader.stream.close()
+}
+
+func (reader vfsReadCloser) Read(buffer []byte) (int, error) {
+	if reader.stream == nil {
+		return 0, io.ErrClosedPipe
+	}
+	return reader.stream.handle.Read(buffer)
 }
 
 func (reader trackedReadCloser) Read(buffer []byte) (int, error) {
@@ -567,6 +668,88 @@ func (reader trackedReadCloser) Read(buffer []byte) (int, error) {
 func (reader trackedReadCloser) Close() error {
 	transferStats.end()
 	return reader.ReadCloser.Close()
+}
+
+func (server *streamServer) registerStream(remote string, start int64, handle vfs.Handle) *activeStream {
+	server.streamMu.Lock()
+	server.nextStreamID++
+	stream := &activeStream{
+		id:     server.nextStreamID,
+		remote: remote,
+		start:  start,
+		handle: handle,
+	}
+	if server.activeStreams == nil {
+		server.activeStreams = map[uint64]*activeStream{}
+	}
+	var staleStreams []*activeStream
+	for id, active := range server.activeStreams {
+		if active.remote == remote && abs64(active.start-start) > streamSeekCancelDistance {
+			staleStreams = append(staleStreams, active)
+			delete(server.activeStreams, id)
+		}
+	}
+	server.activeStreams[stream.id] = stream
+	server.streamMu.Unlock()
+
+	for _, stale := range staleStreams {
+		_ = stale.close()
+	}
+	return stream
+}
+
+func (server *streamServer) unregisterStream(stream *activeStream) {
+	if stream == nil {
+		return
+	}
+	server.streamMu.Lock()
+	if active, ok := server.activeStreams[stream.id]; ok && active == stream {
+		delete(server.activeStreams, stream.id)
+	}
+	server.streamMu.Unlock()
+}
+
+func (server *streamServer) closeActiveStreams() {
+	server.streamMu.Lock()
+	streams := make([]*activeStream, 0, len(server.activeStreams))
+	for id, stream := range server.activeStreams {
+		streams = append(streams, stream)
+		delete(server.activeStreams, id)
+	}
+	server.streamMu.Unlock()
+
+	for _, stream := range streams {
+		_ = stream.close()
+	}
+}
+
+func (stream *activeStream) close() error {
+	if stream == nil || stream.handle == nil {
+		return nil
+	}
+	var err error
+	stream.once.Do(func() {
+		err = stream.handle.Close()
+	})
+	return err
+}
+
+func (server *streamServer) close() {
+	server.closeActiveStreams()
+	if server.server != nil {
+		_ = server.server.Close()
+	}
+	if server.vfsys != nil {
+		server.vfsys.Shutdown()
+		server.vfsys = nil
+	}
+}
+
+func abs64(value int64) int64 {
+	if value < 0 {
+		return -value
+	}
+	return value
 }
 
 func (stats *transferStatsState) begin(remote string) {
@@ -685,6 +868,29 @@ func contentType(remote string) string {
 	}
 }
 
+func streamVFSOptions(cacheMaxSizeValue string, cacheMaxAgeValue string) (vfscommon.Options, error) {
+	opt := vfscommon.Opt
+	opt.ReadOnly = true
+	opt.CacheMode = vfscommon.CacheModeFull
+	opt.ReadAhead = 128 * fs.Mebi
+
+	if cacheMaxSizeValue == "" {
+		cacheMaxSizeValue = defaultStreamVFSCacheMaxSize
+	}
+	if err := opt.CacheMaxSize.Set(cacheMaxSizeValue); err != nil {
+		return opt, fmt.Errorf("invalid VFS cache max size %q: %w", cacheMaxSizeValue, err)
+	}
+
+	if cacheMaxAgeValue == "" {
+		cacheMaxAgeValue = defaultStreamVFSCacheMaxAge
+	}
+	if err := opt.CacheMaxAge.Set(cacheMaxAgeValue); err != nil {
+		return opt, fmt.Errorf("invalid VFS cache max age %q: %w", cacheMaxAgeValue, err)
+	}
+
+	return opt, nil
+}
+
 func setConfigPath(value string) error {
 	value = trimPathQuotes(value)
 	if value == "" {
@@ -699,6 +905,21 @@ func setConfigPath(value string) error {
 	}
 	configfile.Install()
 	return nil
+}
+
+func setCacheDir(value string) error {
+	value = trimPathQuotes(value)
+	if value == "" {
+		return nil
+	}
+	abs, err := filepath.Abs(value)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(abs, 0700); err != nil {
+		return err
+	}
+	return config.SetCacheDir(abs)
 }
 
 func trimPathQuotes(value string) string {

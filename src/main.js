@@ -1,4 +1,5 @@
 const tauriInvoke = window.__TAURI__?.core?.invoke;
+const tauriListen = window.__TAURI__?.event?.listen;
 let playerActive = false;
 let surfaceSyncFrame = 0;
 let surfaceTrackingTimer = 0;
@@ -11,6 +12,11 @@ let progressDragging = false;
 let lastPlayerState = null;
 let playerFillWindow = false;
 let playerFullscreen = false;
+let playerPaused = false;
+let fullscreenProgressHideTimer = 0;
+let fullscreenPointerTimer = 0;
+let lastFullscreenPointerKey = "";
+let keyboardArrowHold = null;
 let runtimePreparePending = false;
 let runtimePrepared = false;
 let scanJobPolling = false;
@@ -22,6 +28,8 @@ let lastMetadataLibraryRefreshDone = -1;
 let pointerHold = null;
 
 const METADATA_LIBRARY_REFRESH_INTERVAL_MS = 2500;
+const KEYBOARD_ARROW_HOLD_MS = 280;
+const FULLSCREEN_PROGRESS_GUTTER = 56;
 
 const els = {
   subtitle: document.querySelector("#subtitle"),
@@ -76,6 +84,7 @@ const els = {
   videoList: document.querySelector("#videoList"),
   playerStatus: document.querySelector("#playerStatus"),
   playerTitle: document.querySelector("#playerTitle"),
+  playerPanel: document.querySelector(".player-panel"),
   videoSurface: document.querySelector("#videoSurface"),
   playerOverlay: document.querySelector("#playerOverlay"),
   pauseBtn: document.querySelector("#pauseBtn"),
@@ -550,6 +559,7 @@ function renderTrackSelect(select, tracks, currentValue, defaults) {
 
 function resetPlayerStateUi() {
   lastPlayerState = null;
+  playerPaused = false;
   els.progressSlider.value = 0;
   els.playerTime.textContent = "00:00 / 00:00";
   renderTrackSelect(els.audioTrackSelect, [], "auto", [
@@ -564,6 +574,7 @@ function resetPlayerStateUi() {
 
 function renderPlayerState(state) {
   lastPlayerState = state;
+  playerPaused = Boolean(state.paused);
   const duration = Number(state.duration || 0);
   const position = Number(state.position || 0);
   els.progressSlider.disabled = !state.active || !duration;
@@ -589,6 +600,95 @@ function renderPlayerState(state) {
   );
   const status = state.paused ? "已暂停" : "正在播放";
   els.playerStatus.textContent = `${status} · rclone缓存 ${formatRate(state.rcloneSpeedBps)}`;
+}
+
+function fullscreenProgressVisible() {
+  return (
+    playerFullscreen &&
+    (document.body.classList.contains("player-fullscreen-progress-visible") ||
+      progressDragging ||
+      els.playerOverlay.matches(":focus-within"))
+  );
+}
+
+function setFullscreenProgressVisible(visible) {
+  const shouldShow = Boolean(visible && playerFullscreen);
+  const changed =
+    document.body.classList.contains("player-fullscreen-progress-visible") !== shouldShow;
+  document.body.classList.toggle("player-fullscreen-progress-visible", shouldShow);
+  if (changed && !playerFullscreen) {
+    lastSurfaceKey = "";
+    scheduleSurfaceSync();
+  }
+}
+
+function hideFullscreenProgress() {
+  window.clearTimeout(fullscreenProgressHideTimer);
+  fullscreenProgressHideTimer = 0;
+  if (!playerFullscreen || progressDragging || els.playerOverlay.matches(":focus-within")) {
+    return;
+  }
+  setFullscreenProgressVisible(false);
+}
+
+function showFullscreenProgress() {
+  if (!playerFullscreen) {
+    return;
+  }
+  setFullscreenProgressVisible(true);
+  window.clearTimeout(fullscreenProgressHideTimer);
+  fullscreenProgressHideTimer = window.setTimeout(hideFullscreenProgress, 1600);
+}
+
+async function pollFullscreenPointer() {
+  if (!playerFullscreen || !tauriInvoke) {
+    return;
+  }
+  try {
+    const position = await tauriInvoke("pointer_position");
+    if (!position) {
+      return;
+    }
+    const key = `${Math.round(position.x)}:${Math.round(position.y)}`;
+    if (lastFullscreenPointerKey && key !== lastFullscreenPointerKey) {
+      showFullscreenProgress();
+    }
+    lastFullscreenPointerKey = key;
+  } catch {
+    stopFullscreenPointerTracking();
+  }
+}
+
+function startFullscreenPointerTracking() {
+  if (fullscreenPointerTimer || !tauriInvoke) {
+    return;
+  }
+  lastFullscreenPointerKey = "";
+  pollFullscreenPointer();
+  fullscreenPointerTimer = window.setInterval(pollFullscreenPointer, 120);
+}
+
+function stopFullscreenPointerTracking() {
+  if (fullscreenPointerTimer) {
+    window.clearInterval(fullscreenPointerTimer);
+    fullscreenPointerTimer = 0;
+  }
+  lastFullscreenPointerKey = "";
+}
+
+function applyPlayerFullscreenUi(enabled) {
+  playerFullscreen = enabled;
+  document.body.classList.toggle("player-fullscreen", enabled);
+  els.fullscreenBtn.textContent = enabled ? "退出全屏" : "全屏";
+  window.clearTimeout(fullscreenProgressHideTimer);
+  fullscreenProgressHideTimer = 0;
+  if (enabled) {
+    startFullscreenPointerTracking();
+    showFullscreenProgress();
+  } else {
+    stopFullscreenPointerTracking();
+    document.body.classList.remove("player-fullscreen-progress-visible");
+  }
 }
 
 async function refreshPlayerState() {
@@ -622,10 +722,12 @@ function isTextEditingTarget(target) {
 function playerSurfaceBounds(visible) {
   const rect = els.videoSurface.getBoundingClientRect();
   const overlayRect = els.playerOverlay?.getBoundingClientRect();
-  const blockedBottom =
-    visible && playerActive && overlayRect && overlayRect.height > 0
-      ? Math.max(0, rect.bottom - Math.max(rect.top, overlayRect.top - 8))
-      : 0;
+  let blockedBottom = 0;
+  if (visible && playerActive && overlayRect && overlayRect.height > 0) {
+    blockedBottom = playerFullscreen
+      ? Math.max(FULLSCREEN_PROGRESS_GUTTER, Math.ceil(overlayRect.height + 8))
+      : Math.max(0, rect.bottom - Math.max(rect.top, overlayRect.top - 8));
+  }
   const height = Math.max(0, rect.height - blockedBottom);
   const scale = window.devicePixelRatio || 1;
   const inViewport =
@@ -945,6 +1047,40 @@ function videoPathLabel(video) {
   return video.remote_path ? `${video.remote_path} / ${relPath}` : relPath;
 }
 
+function videoHistoryLabel(video) {
+  const playCount = Number(video.play_count || 0);
+  const position = Number(video.last_position || 0);
+  const duration = Number(video.last_duration || 0);
+  if (!playCount && position <= 0) {
+    return "";
+  }
+  const progress =
+    duration > 0
+      ? `上次 ${formatTime(Math.min(position, duration))} / ${formatTime(duration)}`
+      : position > 0
+        ? `上次 ${formatTime(position)}`
+        : "看过";
+  return playCount > 0 ? `${progress} · ${playCount} 次` : progress;
+}
+
+function videoMetaLabel(video) {
+  const parts = [mediaLabel(video), formatBytes(video.size), video.metadata_status];
+  const history = videoHistoryLabel(video);
+  if (history) {
+    parts.push(history);
+  }
+  return parts.join(" · ");
+}
+
+function episodeMetaLabel(video) {
+  const parts = [formatBytes(video.size), videoPathLabel(video)];
+  const history = videoHistoryLabel(video);
+  if (history) {
+    parts.push(history);
+  }
+  return parts.join(" · ");
+}
+
 function appendMarkedTitle(element, text, missingMetadata) {
   element.textContent = "";
   if (missingMetadata) {
@@ -1006,7 +1142,7 @@ function renderSingleVideo(video) {
 
   const meta = document.createElement("p");
   meta.className = "video-meta";
-  meta.textContent = `${mediaLabel(video)} · ${formatBytes(video.size)} · ${video.metadata_status}`;
+  meta.textContent = videoMetaLabel(video);
   body.appendChild(meta);
 
   const path = document.createElement("p");
@@ -1165,7 +1301,7 @@ function renderEpisodeRow(video) {
 
   const meta = document.createElement("div");
   meta.className = "episode-meta";
-  meta.textContent = `${formatBytes(video.size)} · ${videoPathLabel(video)}`;
+  meta.textContent = episodeMetaLabel(video);
 
   row.append(label, meta, renderVideoActions(video));
   return row;
@@ -1325,7 +1461,6 @@ async function setPlayerFullscreen(enabled) {
   }
   try {
     await tauriInvoke("player_set_fullscreen", { fullscreen: enabled });
-    playerFullscreen = enabled;
   } catch (error) {
     els.scanState.textContent = errorMessage(error);
     if (enabled) {
@@ -1338,7 +1473,7 @@ async function setPlayerFullscreen(enabled) {
   if (!enabled) {
     setPlayerFillWindow(false);
   }
-  els.fullscreenBtn.textContent = enabled ? "退出全屏" : "全屏";
+  applyPlayerFullscreenUi(enabled);
   if (surfaceSyncPending) {
     lastSurfaceKey = "";
   }
@@ -1351,6 +1486,7 @@ async function stopPlayer() {
     return;
   }
   try {
+    stopKeyboardArrowHold(false);
     await tauriInvoke("player_stop");
     playerActive = false;
     playerPaused = false;
@@ -1366,6 +1502,7 @@ async function stopPlayer() {
     setPlayerEnabled(false);
     setPlayerInfo("未播放", "选择一个视频开始播放");
     await syncPlayerSurface(false);
+    refreshLibraryVideos().catch(() => {});
   } catch (error) {
     els.scanState.textContent = error.message || String(error);
   }
@@ -1450,12 +1587,86 @@ function handleSurfacePointerDown(event) {
   }
 }
 
+function arrowKeyConfig(key) {
+  if (key === "arrowleft") {
+    return {
+      seek: -5,
+      speed: 0.5,
+      label: "倍速 0.5x",
+    };
+  }
+  if (key === "arrowright") {
+    return {
+      seek: 5,
+      speed: 2,
+      label: "倍速 2.0x",
+    };
+  }
+  return null;
+}
+
+function startKeyboardArrowHold(key) {
+  const config = arrowKeyConfig(key);
+  if (!config || !playerActive) {
+    return;
+  }
+  if (keyboardArrowHold?.key === key) {
+    return;
+  }
+  stopKeyboardArrowHold(false);
+  keyboardArrowHold = {
+    key,
+    speedActive: false,
+    timer: window.setTimeout(() => {
+      if (!keyboardArrowHold || keyboardArrowHold.key !== key || !playerActive) {
+        return;
+      }
+      keyboardArrowHold.speedActive = true;
+      setPlayerSpeed(config.speed).catch((error) => {
+        els.scanState.textContent = errorMessage(error);
+      });
+      setPlayerInfo(config.label, "");
+      showFullscreenProgress();
+    }, KEYBOARD_ARROW_HOLD_MS),
+  };
+}
+
+function stopKeyboardArrowHold(applyTap) {
+  if (!keyboardArrowHold) {
+    return;
+  }
+  const hold = keyboardArrowHold;
+  const config = arrowKeyConfig(hold.key);
+  keyboardArrowHold = null;
+  window.clearTimeout(hold.timer);
+  if (!playerActive || !config) {
+    return;
+  }
+  if (hold.speedActive) {
+    setPlayerSpeed(1).catch((error) => {
+      els.scanState.textContent = errorMessage(error);
+    });
+    setPlayerInfo(playerPaused ? "已暂停" : "正在播放", "");
+  } else if (applyTap) {
+    seekPlayer(config.seek);
+  }
+}
+
 function handlePlayerKeydown(event) {
+  const key = event.key.toLowerCase();
+  if (key === "escape" && playerFullscreen) {
+    event.preventDefault();
+    event.stopPropagation();
+    setPlayerFullscreen(false).catch((error) => {
+      els.scanState.textContent = errorMessage(error);
+    });
+    return;
+  }
+
   if (isTextEditingTarget(event.target) || event.ctrlKey || event.altKey || event.metaKey) {
     return;
   }
 
-  const key = event.key.toLowerCase();
   const activeKeys = new Set([" ", "arrowleft", "arrowright", "arrowup", "arrowdown", "f", "m", "f11"]);
   if (!activeKeys.has(key)) {
     return;
@@ -1472,12 +1683,20 @@ function handlePlayerKeydown(event) {
   }
 
   event.preventDefault();
+  event.stopPropagation();
   if (key === " ") {
+    if (event.repeat) {
+      return;
+    }
     pausePlayer(!playerPaused);
   } else if (key === "arrowleft") {
-    seekPlayer(-5);
+    if (!event.repeat) {
+      startKeyboardArrowHold(key);
+    }
   } else if (key === "arrowright") {
-    seekPlayer(5);
+    if (!event.repeat) {
+      startKeyboardArrowHold(key);
+    }
   } else if (key === "arrowup") {
     changePlayerVolume(5);
   } else if (key === "arrowdown") {
@@ -1491,6 +1710,16 @@ function handlePlayerKeydown(event) {
     els.volumeSlider.value = String(next);
     setPlayerVolume().then(() => setPlayerInfo(next ? `音量 ${next}%` : "已静音", ""));
   }
+}
+
+function handlePlayerKeyup(event) {
+  const key = event.key.toLowerCase();
+  if (!keyboardArrowHold || keyboardArrowHold.key !== key) {
+    return;
+  }
+  event.preventDefault();
+  event.stopPropagation();
+  stopKeyboardArrowHold(true);
 }
 
 async function loadVideos() {
@@ -1560,9 +1789,16 @@ els.stopBtn.addEventListener("click", stopPlayer);
 els.volumeSlider.addEventListener("change", setPlayerVolume);
 els.progressSlider.addEventListener("input", () => {
   progressDragging = true;
+  showFullscreenProgress();
   updateProgressPreview();
 });
-els.progressSlider.addEventListener("change", seekPlayerToProgress);
+els.progressSlider.addEventListener("change", () => {
+  seekPlayerToProgress().finally(() => {
+    if (playerFullscreen) {
+      showFullscreenProgress();
+    }
+  });
+});
 els.audioTrackSelect.addEventListener("change", selectAudioTrack);
 els.subtitleTrackSelect.addEventListener("change", selectSubtitleTrack);
 els.loadSubtitleBtn.addEventListener("click", loadSubtitle);
@@ -1572,11 +1808,33 @@ els.fillWindowBtn.addEventListener("click", () => {
 els.fullscreenBtn.addEventListener("click", () => {
   setPlayerFullscreen(!playerFullscreen);
 });
+els.playerPanel.addEventListener("pointermove", showFullscreenProgress);
+els.playerOverlay.addEventListener("focusin", showFullscreenProgress);
+els.playerOverlay.addEventListener("focusout", () => {
+  if (playerFullscreen) {
+    fullscreenProgressHideTimer = window.setTimeout(hideFullscreenProgress, 400);
+  }
+});
+document.addEventListener("keydown", handlePlayerKeydown, true);
+document.addEventListener("keyup", handlePlayerKeyup, true);
+window.addEventListener("blur", () => stopKeyboardArrowHold(false));
 window.addEventListener("resize", scheduleSurfaceSync);
 window.addEventListener("scroll", scheduleSurfaceSync, true);
 document.addEventListener("scroll", scheduleSurfaceSync, true);
 window.visualViewport?.addEventListener("scroll", scheduleSurfaceSync);
 window.visualViewport?.addEventListener("resize", scheduleSurfaceSync);
+tauriListen?.("player-surface-pointer-move", showFullscreenProgress)?.catch(() => {});
+tauriListen?.("player-native-fullscreen-changed", (event) => {
+  const enabled = Boolean(event.payload);
+  if (enabled) {
+    setPlayerFillWindow(true);
+  } else {
+    setPlayerFillWindow(false);
+  }
+  applyPlayerFullscreenUi(enabled);
+  lastSurfaceKey = "";
+  scheduleStableSurfaceSync();
+})?.catch(() => {});
 window.setTimeout(() => {
   loadSettings().catch((error) => {
     els.scanState.textContent = error.message || String(error);

@@ -8,6 +8,7 @@ $dllPath = Join-Path $buildDir "rclone_bridge.dll"
 $cacheRoot = Join-Path $repoPath "data\build-cache"
 $goCache = Join-Path $cacheRoot "go-build"
 $goModCache = Join-Path $cacheRoot "go-mod"
+$goPath = Join-Path $cacheRoot "go"
 $tempDir = Join-Path $cacheRoot "temp"
 
 function Add-MingwPath {
@@ -39,10 +40,12 @@ if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
     throw "gcc was not found. Install MinGW and ensure gcc.exe is available."
 }
 
-New-Item -ItemType Directory -Force -Path $buildDir, $goCache, $goModCache, $tempDir | Out-Null
+New-Item -ItemType Directory -Force -Path $buildDir, $goCache, $goModCache, $goPath, $tempDir | Out-Null
 $env:CGO_ENABLED = "1"
 $env:GOCACHE = $goCache
 $env:GOMODCACHE = $goModCache
+$env:GOPATH = $goPath
+$env:GOPROXY = "https://goproxy.cn,direct"
 $env:GOTMPDIR = $tempDir
 $env:TEMP = $tempDir
 $env:TMP = $tempDir

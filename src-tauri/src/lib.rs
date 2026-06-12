@@ -16,20 +16,23 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use tauri::Emitter;
 use tauri_plugin_log::{Target, TargetKind};
 
 #[cfg(windows)]
 use windows::{
     core::{w, PCWSTR},
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
         System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::{
-            CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, KillTimer, SetTimer,
-            SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_WNDPROC, HWND_TOP, SWP_NOACTIVATE,
-            SWP_NOCOPYBITS, SWP_NOOWNERZORDER, SWP_SHOWWINDOW, SW_HIDE, WINDOW_EX_STYLE,
-            WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN,
-            WM_RBUTTONUP, WM_TIMER, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+            CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos,
+            KillTimer, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_WNDPROC,
+            HWND_TOP, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOOWNERZORDER, SWP_SHOWWINDOW, SW_HIDE,
+            WINDOW_EX_STYLE, WM_CONTEXTMENU, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
+            WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
+            WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDPROC, WS_CHILD, WS_CLIPCHILDREN,
+            WS_CLIPSIBLINGS,
         },
     },
 };
@@ -52,6 +55,12 @@ struct DesktopStatus {
     rclone: Probe,
     go: Probe,
     notes: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct PointerPosition {
+    x: i32,
+    y: i32,
 }
 
 #[derive(Serialize)]
@@ -129,6 +138,8 @@ struct PlayResult {
     id: i64,
     title: String,
     url: String,
+    last_position: f64,
+    last_duration: f64,
 }
 
 #[derive(Serialize)]
@@ -245,6 +256,10 @@ struct VideoItem {
     overview: String,
     metadata_status: String,
     size: i64,
+    last_played_at: String,
+    last_position: f64,
+    last_duration: f64,
+    play_count: i64,
 }
 
 struct PlaybackVideo {
@@ -252,6 +267,8 @@ struct PlaybackVideo {
     title: String,
     remote_path: String,
     rel_path: String,
+    last_position: f64,
+    last_duration: f64,
 }
 
 #[derive(Clone)]
@@ -376,6 +393,10 @@ const SETTING_KEYS: &[&str] = &[
     "vfs_cache_max_age",
 ];
 const DEFAULT_VFS_CACHE_DIR: &str = "vfs-cache";
+const DEFAULT_VFS_CACHE_MAX_SIZE: &str = "64G";
+const DEFAULT_VFS_CACHE_MAX_AGE: &str = "24h";
+const LEGACY_VFS_CACHE_MAX_SIZE: &str = "10G";
+const LEGACY_VFS_CACHE_MAX_AGE: &str = "2h";
 
 type BridgeListJson = unsafe extern "C" fn(*const c_char, *const c_char, c_int) -> *mut c_char;
 type BridgeStartListTaskJson =
@@ -383,7 +404,13 @@ type BridgeStartListTaskJson =
 type BridgeListTaskProgressJson = unsafe extern "C" fn(*const c_char) -> *mut c_char;
 type BridgeListTaskResultJson = unsafe extern "C" fn(*const c_char) -> *mut c_char;
 type BridgeCancelListTaskJson = unsafe extern "C" fn(*const c_char) -> *mut c_char;
-type BridgeStartStreamServer = unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_char;
+type BridgeStartStreamServer = unsafe extern "C" fn(
+    *const c_char,
+    *const c_char,
+    *const c_char,
+    *const c_char,
+    *const c_char,
+) -> *mut c_char;
 type BridgeResetJson = unsafe extern "C" fn() -> *mut c_char;
 type BridgeTransferStatsJson = unsafe extern "C" fn() -> *mut c_char;
 type BridgeFreeString = unsafe extern "C" fn(*mut c_char);
@@ -400,6 +427,9 @@ type MpvErrorString = unsafe extern "C" fn(c_int) -> *const c_char;
 static RCLONE_BRIDGE: OnceLock<Mutex<Option<RcloneBridgeRuntime>>> = OnceLock::new();
 static MPV_PLAYER: OnceLock<Mutex<Option<MpvPlayer>>> = OnceLock::new();
 static SCAN_JOB: OnceLock<Mutex<Option<ScanJob>>> = OnceLock::new();
+static APPLIED_PROXY_ENV: OnceLock<Mutex<Option<ProxyEnv>>> = OnceLock::new();
+static CURRENT_PLAYBACK_VIDEO_ID: OnceLock<Mutex<Option<i64>>> = OnceLock::new();
+static LAST_HISTORY_SAVE: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 #[cfg(windows)]
 static APP_WEBVIEW_WINDOW: OnceLock<Mutex<Option<tauri::WebviewWindow>>> = OnceLock::new();
 #[cfg(windows)]
@@ -462,12 +492,13 @@ fn save_and_apply_settings(
     let previous = load_settings(&conn).ok();
     save_settings_to_db(&conn, &settings).map_err(|error| error.to_string())?;
     let settings = load_settings(&conn).map_err(|error| error.to_string())?;
-    apply_external_proxy_settings(&settings);
+    let proxy_env_changed = apply_external_proxy_settings(&settings);
     if force_network_reset
         || previous
             .as_ref()
             .map(|previous| proxy_settings_changed(previous, &settings))
             .unwrap_or(false)
+        || proxy_env_changed
     {
         reset_external_network_runtime()?;
     }
@@ -558,7 +589,8 @@ fn list_videos_blocking(query: Option<String>, limit: Option<i64>) -> Result<Vid
         SELECT id, name, remote_path, rel_path, media_type, parsed_title, display_title,
                chinese_title, original_title, release_year, season_number,
                episode_number, episode_title, poster_url, overview,
-               metadata_status, size
+               metadata_status, size, last_played_at, last_position,
+               last_duration, play_count
         FROM videos
         {where_clause}
         ORDER BY
@@ -600,6 +632,10 @@ fn list_videos_blocking(query: Option<String>, limit: Option<i64>) -> Result<Vid
                 overview: row.get("overview")?,
                 metadata_status: row.get("metadata_status")?,
                 size: row.get("size")?,
+                last_played_at: row.get("last_played_at")?,
+                last_position: row.get("last_position")?,
+                last_duration: row.get("last_duration")?,
+                play_count: row.get("play_count")?,
             })
         })
         .map_err(|error| error.to_string())?;
@@ -626,7 +662,7 @@ async fn scan_videos(settings: AppSettings) -> Result<ScanResult, String> {
 fn scan_videos_blocking(settings: AppSettings) -> Result<ScanResult, String> {
     let conn = open_database()?;
     save_settings_to_db(&conn, &settings).map_err(|error| error.to_string())?;
-    apply_external_proxy_settings(&settings);
+    apply_external_proxy_settings_for_rclone(&settings)?;
     let remote_paths = configured_remote_paths(&settings);
     if remote_paths.is_empty() {
         return Err("at least one remote path is required".to_string());
@@ -883,7 +919,7 @@ fn run_metadata_job(job_id: String, settings: AppSettings, full: bool) {
 fn scan_videos_job_blocking(job_id: &str, settings: AppSettings) -> Result<ScanResult, String> {
     let conn = open_database()?;
     save_settings_to_db(&conn, &settings).map_err(|error| error.to_string())?;
-    apply_external_proxy_settings(&settings);
+    apply_external_proxy_settings_for_rclone(&settings)?;
     let remote_paths = configured_remote_paths(&settings);
     if remote_paths.is_empty() {
         return Err("at least one remote path is required".to_string());
@@ -1311,7 +1347,9 @@ fn rclone_list_blocking(
     remote_path: String,
     limit: Option<i32>,
 ) -> Result<serde_json::Value, String> {
-    apply_saved_external_proxy_settings();
+    let conn = open_database()?;
+    let settings = load_settings(&conn).map_err(|error| error.to_string())?;
+    apply_external_proxy_settings_for_rclone(&settings)?;
     let project_dir = project_dir();
     let bridge_path = find_rclone_bridge(&project_dir).ok_or_else(|| {
         "rclone_bridge.dll was not found. Run scripts/build-rclone-bridge.ps1.".to_string()
@@ -1341,7 +1379,8 @@ async fn play_video(id: i64) -> Result<PlayResult, String> {
 fn play_video_blocking(id: i64) -> Result<PlayResult, String> {
     let conn = open_database()?;
     let settings = load_settings(&conn).map_err(|error| error.to_string())?;
-    apply_external_proxy_settings(&settings);
+    apply_external_proxy_settings_for_rclone(&settings)?;
+    let _ = save_current_playback_history(true);
     let video = video_for_playback(&conn, id)?;
     let stream = start_stream_server_for_remote(&settings, &video.remote_path)?;
     let url = format!(
@@ -1350,10 +1389,14 @@ fn play_video_blocking(id: i64) -> Result<PlayResult, String> {
         encode_query_component(&video.rel_path)
     );
     play_url_with_mpv(&url)?;
+    mark_video_play_started(&conn, video.id)?;
+    set_current_playback_video_id(Some(video.id));
     Ok(PlayResult {
         id: video.id,
         title: video.title,
         url,
+        last_position: video.last_position,
+        last_duration: video.last_duration,
     })
 }
 
@@ -1367,7 +1410,7 @@ async fn prepare_playback() -> Result<PlayerCommandResult, String> {
 fn prepare_playback_blocking() -> Result<PlayerCommandResult, String> {
     let conn = open_database()?;
     let settings = load_settings(&conn).map_err(|error| error.to_string())?;
-    apply_external_proxy_settings(&settings);
+    apply_external_proxy_settings_for_rclone(&settings)?;
     if let Some(remote_path) = configured_remote_paths(&settings).first() {
         start_stream_server_for_remote(&settings, remote_path)?;
     }
@@ -1390,8 +1433,21 @@ fn start_stream_server_for_remote(
     let config_path =
         CString::new(settings.config_path.clone()).map_err(|error| error.to_string())?;
     let remote_path = CString::new(remote_path.trim()).map_err(|error| error.to_string())?;
-    let raw =
-        call_rclone_start_stream_server(&bridge_path, config_path.as_ptr(), remote_path.as_ptr())?;
+    let cache_dir = runtime_setting_path(&settings.vfs_cache_dir, DEFAULT_VFS_CACHE_DIR);
+    let cache_dir = CString::new(display_path(&cache_dir)).map_err(|error| error.to_string())?;
+    let cache_max_size =
+        non_empty_setting(settings.vfs_cache_max_size.as_str(), "vfs_cache_max_size");
+    let cache_max_age = non_empty_setting(settings.vfs_cache_max_age.as_str(), "vfs_cache_max_age");
+    let cache_max_size = CString::new(cache_max_size).map_err(|error| error.to_string())?;
+    let cache_max_age = CString::new(cache_max_age).map_err(|error| error.to_string())?;
+    let raw = call_rclone_start_stream_server(
+        &bridge_path,
+        config_path.as_ptr(),
+        remote_path.as_ptr(),
+        cache_dir.as_ptr(),
+        cache_max_size.as_ptr(),
+        cache_max_age.as_ptr(),
+    )?;
     let value: serde_json::Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
     if let Some(error) = value.get("error").and_then(serde_json::Value::as_str) {
         return Err(error.to_string());
@@ -1501,11 +1557,13 @@ fn player_state() -> Result<PlayerState, String> {
         player.state()?
     };
     apply_rclone_transfer_stats(&mut state);
+    let _ = save_playback_history_from_state(&state, false);
     Ok(state)
 }
 
 #[tauri::command]
 fn player_stop() -> Result<PlayerCommandResult, String> {
+    let _ = save_current_playback_history(true);
     let mut guard = MPV_PLAYER
         .get_or_init(|| Mutex::new(None))
         .lock()
@@ -1514,6 +1572,7 @@ fn player_stop() -> Result<PlayerCommandResult, String> {
         return Err("no active playback".to_string());
     }
     *guard = None;
+    set_current_playback_video_id(None);
     hide_playback_surface()?;
     Ok(PlayerCommandResult {
         status: "stopped".to_string(),
@@ -1586,6 +1645,28 @@ fn toggle_window_fullscreen(window: tauri::Window) -> Result<PlayerCommandResult
     })
 }
 
+#[tauri::command]
+fn pointer_position() -> Option<PointerPosition> {
+    current_pointer_position()
+}
+
+#[cfg(windows)]
+fn current_pointer_position() -> Option<PointerPosition> {
+    let mut point = POINT::default();
+    unsafe {
+        GetCursorPos(&mut point).ok()?;
+    }
+    Some(PointerPosition {
+        x: point.x,
+        y: point.y,
+    })
+}
+
+#[cfg(not(windows))]
+fn current_pointer_position() -> Option<PointerPosition> {
+    None
+}
+
 fn open_database() -> Result<Connection, String> {
     let data_dir = runtime_data_dir();
     fs::create_dir_all(&data_dir).map_err(|error| error.to_string())?;
@@ -1644,6 +1725,10 @@ fn init_database(conn: &Connection) -> rusqlite::Result<()> {
         ("metadata_error", "TEXT NOT NULL DEFAULT ''"),
         ("metadata_json", "TEXT NOT NULL DEFAULT '{}'"),
         ("enriched_at", "TEXT NOT NULL DEFAULT ''"),
+        ("last_played_at", "TEXT NOT NULL DEFAULT ''"),
+        ("last_position", "REAL NOT NULL DEFAULT 0"),
+        ("last_duration", "REAL NOT NULL DEFAULT 0"),
+        ("play_count", "INTEGER NOT NULL DEFAULT 0"),
     ];
     for (name, declaration) in columns {
         if !existing.contains(name) {
@@ -1672,7 +1757,19 @@ fn insert_default_settings(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 fn migrate_runtime_settings(conn: &Connection) -> rusqlite::Result<()> {
-    normalize_relative_runtime_setting(conn, "vfs_cache_dir", DEFAULT_VFS_CACHE_DIR)
+    normalize_relative_runtime_setting(conn, "vfs_cache_dir", DEFAULT_VFS_CACHE_DIR)?;
+    upgrade_legacy_default_setting(
+        conn,
+        "vfs_cache_max_size",
+        LEGACY_VFS_CACHE_MAX_SIZE,
+        DEFAULT_VFS_CACHE_MAX_SIZE,
+    )?;
+    upgrade_legacy_default_setting(
+        conn,
+        "vfs_cache_max_age",
+        LEGACY_VFS_CACHE_MAX_AGE,
+        DEFAULT_VFS_CACHE_MAX_AGE,
+    )
 }
 
 fn normalize_relative_runtime_setting(
@@ -1686,6 +1783,22 @@ fn normalize_relative_runtime_setting(
         conn.execute(
             "UPDATE settings SET value = ? WHERE key = ?",
             (normalized.as_str(), key),
+        )?;
+    }
+    Ok(())
+}
+
+fn upgrade_legacy_default_setting(
+    conn: &Connection,
+    key: &str,
+    legacy: &str,
+    replacement: &str,
+) -> rusqlite::Result<()> {
+    let value = setting_value(conn, key)?.unwrap_or_default();
+    if value.trim().eq_ignore_ascii_case(legacy) {
+        conn.execute(
+            "UPDATE settings SET value = ? WHERE key = ?",
+            (replacement, key),
         )?;
     }
     Ok(())
@@ -1729,6 +1842,25 @@ fn relative_runtime_setting_value(value: &str, fallback: &str) -> String {
     fallback.to_string()
 }
 
+fn runtime_setting_path(value: &str, fallback: &str) -> PathBuf {
+    let value = relative_runtime_setting_value(value, fallback);
+    let path = PathBuf::from(value);
+    if path.is_absolute() {
+        path
+    } else {
+        runtime_data_dir().join(path)
+    }
+}
+
+fn non_empty_setting(value: &str, key: &str) -> String {
+    let value = value.trim();
+    if value.is_empty() {
+        default_setting_value(key)
+    } else {
+        value.to_string()
+    }
+}
+
 fn load_settings(conn: &Connection) -> rusqlite::Result<AppSettings> {
     Ok(AppSettings {
         config_path: setting_with_default(conn, "config_path")?,
@@ -1762,8 +1894,8 @@ fn default_setting_value(key: &str) -> String {
         "system_proxy_enabled" => "0",
         "manual_proxy_url" => "",
         "vfs_cache_dir" => DEFAULT_VFS_CACHE_DIR,
-        "vfs_cache_max_size" => "10G",
-        "vfs_cache_max_age" => "2h",
+        "vfs_cache_max_size" => DEFAULT_VFS_CACHE_MAX_SIZE,
+        "vfs_cache_max_age" => DEFAULT_VFS_CACHE_MAX_AGE,
         _ => "",
     }
     .to_string()
@@ -1854,7 +1986,7 @@ fn unquote_setting(value: &str) -> &str {
     value
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct ProxyEnv {
     http: Option<String>,
     https: Option<String>,
@@ -1864,27 +1996,47 @@ struct ProxyEnv {
 fn apply_saved_external_proxy_settings() {
     if let Ok(conn) = open_database() {
         if let Ok(settings) = load_settings(&conn) {
-            apply_external_proxy_settings(&settings);
+            let _ = apply_external_proxy_settings(&settings);
         }
     }
 }
 
-fn apply_external_proxy_settings(settings: &AppSettings) {
-    if let Some(proxy) = proxy_env_from_server(&settings.manual_proxy_url) {
-        set_proxy_env(proxy);
-        return;
+fn apply_external_proxy_settings_for_rclone(settings: &AppSettings) -> Result<(), String> {
+    if apply_external_proxy_settings(settings) {
+        reset_external_network_runtime()?;
     }
+    Ok(())
+}
 
-    if !setting_enabled(&settings.system_proxy_enabled) {
-        clear_proxy_env();
-        return;
-    }
-
-    if let Some(proxy) = system_proxy_env() {
+fn apply_external_proxy_settings(settings: &AppSettings) -> bool {
+    let proxy = effective_proxy_env(settings);
+    let changed = APPLIED_PROXY_ENV
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .map(|mut previous| {
+            let changed = *previous != proxy;
+            *previous = proxy.clone();
+            changed
+        })
+        .unwrap_or(true);
+    if let Some(proxy) = proxy {
         set_proxy_env(proxy);
     } else {
         clear_proxy_env();
     }
+    changed
+}
+
+fn effective_proxy_env(settings: &AppSettings) -> Option<ProxyEnv> {
+    if let Some(proxy) = proxy_env_from_server(&settings.manual_proxy_url) {
+        return Some(proxy);
+    }
+
+    if !setting_enabled(&settings.system_proxy_enabled) {
+        return None;
+    }
+
+    system_proxy_env()
 }
 
 fn proxy_settings_changed(previous: &AppSettings, current: &AppSettings) -> bool {
@@ -3754,7 +3906,8 @@ fn looks_like_bearer(value: &str) -> bool {
 fn video_for_playback(conn: &Connection, id: i64) -> Result<PlaybackVideo, String> {
     conn.query_row(
         r#"
-        SELECT id, remote_path, rel_path, name, parsed_title, display_title, chinese_title, original_title
+        SELECT id, remote_path, rel_path, name, parsed_title, display_title, chinese_title,
+               original_title, last_position, last_duration
         FROM videos
         WHERE id = ?
         "#,
@@ -3776,6 +3929,8 @@ fn video_for_playback(conn: &Connection, id: i64) -> Result<PlaybackVideo, Strin
                 ]),
                 remote_path: row.get("remote_path")?,
                 rel_path: row.get("rel_path")?,
+                last_position: row.get("last_position")?,
+                last_duration: row.get("last_duration")?,
             })
         },
     )
@@ -3783,6 +3938,112 @@ fn video_for_playback(conn: &Connection, id: i64) -> Result<PlaybackVideo, Strin
         rusqlite::Error::QueryReturnedNoRows => "video was not found".to_string(),
         other => other.to_string(),
     })
+}
+
+fn set_current_playback_video_id(id: Option<i64>) {
+    if let Ok(mut guard) = CURRENT_PLAYBACK_VIDEO_ID
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+    {
+        *guard = id;
+    }
+    if let Ok(mut guard) = LAST_HISTORY_SAVE.get_or_init(|| Mutex::new(None)).lock() {
+        *guard = None;
+    }
+}
+
+fn current_playback_video_id() -> Option<i64> {
+    CURRENT_PLAYBACK_VIDEO_ID
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)
+}
+
+fn save_current_playback_history(force: bool) -> Result<(), String> {
+    let state = {
+        let mut guard = MPV_PLAYER
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .map_err(|_| "mpv player lock was poisoned".to_string())?;
+        let Some(player) = guard.as_mut() else {
+            return Ok(());
+        };
+        player.state()?
+    };
+    save_playback_history_from_state(&state, force)
+}
+
+fn save_playback_history_from_state(state: &PlayerState, force: bool) -> Result<(), String> {
+    if !state.active || !should_save_playback_history(force) {
+        return Ok(());
+    }
+    let Some(video_id) = current_playback_video_id() else {
+        return Ok(());
+    };
+    let conn = open_database()?;
+    update_video_playback_history(&conn, video_id, state.position, state.duration)
+}
+
+fn should_save_playback_history(force: bool) -> bool {
+    if force {
+        return true;
+    }
+    let now = Instant::now();
+    LAST_HISTORY_SAVE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .map(|mut last| {
+            if last.is_some_and(|last| now.duration_since(last) < Duration::from_secs(5)) {
+                false
+            } else {
+                *last = Some(now);
+                true
+            }
+        })
+        .unwrap_or(true)
+}
+
+fn mark_video_play_started(conn: &Connection, id: i64) -> Result<(), String> {
+    conn.execute(
+        "UPDATE videos SET last_played_at = ?, play_count = play_count + 1 WHERE id = ?",
+        (scan_marker(), id),
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn update_video_playback_history(
+    conn: &Connection,
+    id: i64,
+    position: f64,
+    duration: f64,
+) -> Result<(), String> {
+    let duration = finite_nonnegative(duration);
+    let mut position = finite_nonnegative(position);
+    if duration > 0.0 {
+        position = position.min(duration);
+    }
+    conn.execute(
+        r#"
+        UPDATE videos SET
+            last_position = ?,
+            last_duration = ?,
+            last_played_at = ?
+        WHERE id = ?
+        "#,
+        rusqlite::params![position, duration, scan_marker(), id],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn finite_nonnegative(value: f64) -> f64 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    }
 }
 
 fn is_video_path(path: &str) -> bool {
@@ -3906,17 +4167,70 @@ impl Drop for PlaybackSurface {
 }
 
 #[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SurfaceArrowKey {
+    Left,
+    Right,
+}
+
+#[cfg(windows)]
+impl SurfaceArrowKey {
+    fn from_vk(key: u16) -> Option<Self> {
+        match key {
+            VK_LEFT_CODE => Some(Self::Left),
+            VK_RIGHT_CODE => Some(Self::Right),
+            _ => None,
+        }
+    }
+
+    fn seek_seconds(self) -> f64 {
+        match self {
+            Self::Left => -5.0,
+            Self::Right => 5.0,
+        }
+    }
+
+    fn hold_speed(self) -> f64 {
+        match self {
+            Self::Left => 0.5,
+            Self::Right => 2.0,
+        }
+    }
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct SurfaceArrowHold {
+    key: SurfaceArrowKey,
+    speed_active: bool,
+}
+
+#[cfg(windows)]
 #[derive(Default)]
 struct SurfaceInputState {
     right_hold_started: Option<Instant>,
     left_hold_active: bool,
     last_left_click: Option<Instant>,
+    last_pointer_move_emitted: Option<Instant>,
+    arrow_hold: Option<SurfaceArrowHold>,
 }
 
 #[cfg(windows)]
 const SURFACE_SPEED_TIMER: usize = 1;
 #[cfg(windows)]
 const SURFACE_REWIND_TIMER: usize = 2;
+#[cfg(windows)]
+const SURFACE_ARROW_HOLD_TIMER: usize = 3;
+#[cfg(windows)]
+const VK_ESCAPE_CODE: u16 = 0x1b;
+#[cfg(windows)]
+const VK_SPACE_CODE: u16 = 0x20;
+#[cfg(windows)]
+const VK_LEFT_CODE: u16 = 0x25;
+#[cfg(windows)]
+const VK_RIGHT_CODE: u16 = 0x27;
+#[cfg(windows)]
+const SURFACE_ARROW_HOLD_MS: u32 = 280;
 
 #[cfg(windows)]
 fn set_playback_surface(parent: isize, bounds: PlayerSurfaceBounds) -> Result<(), String> {
@@ -3990,6 +4304,138 @@ fn install_surface_wndproc(hwnd: isize) -> isize {
 }
 
 #[cfg(windows)]
+fn app_webview_window() -> Result<tauri::WebviewWindow, String> {
+    APP_WEBVIEW_WINDOW
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .map_err(|_| "app window lock was poisoned".to_string())?
+        .clone()
+        .ok_or_else(|| "app window was not captured".to_string())
+}
+
+#[cfg(windows)]
+fn set_app_window_fullscreen(fullscreen: bool) -> Result<(), String> {
+    let window = app_webview_window()?;
+    window
+        .set_fullscreen(fullscreen)
+        .map_err(|error| error.to_string())?;
+    let _ = window.emit("player-native-fullscreen-changed", fullscreen);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn emit_surface_pointer_move() {
+    let now = Instant::now();
+    let should_emit = SURFACE_INPUT
+        .get_or_init(|| Mutex::new(SurfaceInputState::default()))
+        .lock()
+        .map(|mut state| {
+            if state
+                .last_pointer_move_emitted
+                .is_some_and(|last| now.duration_since(last) < Duration::from_millis(120))
+            {
+                false
+            } else {
+                state.last_pointer_move_emitted = Some(now);
+                true
+            }
+        })
+        .unwrap_or(false);
+
+    if should_emit {
+        if let Ok(window) = app_webview_window() {
+            let _ = window.emit("player-surface-pointer-move", ());
+        }
+    }
+}
+
+#[cfg(windows)]
+fn surface_keydown_is_repeat(lparam: LPARAM) -> bool {
+    ((lparam.0 as usize) & (1usize << 30)) != 0
+}
+
+#[cfg(windows)]
+fn start_surface_arrow_hold(hwnd: HWND, key: SurfaceArrowKey) {
+    let mut restore_speed = false;
+    let mut start_timer = false;
+    if let Ok(mut state) = SURFACE_INPUT
+        .get_or_init(|| Mutex::new(SurfaceInputState::default()))
+        .lock()
+    {
+        if state.arrow_hold.is_some_and(|hold| hold.key == key) {
+            return;
+        }
+        restore_speed = state.arrow_hold.is_some_and(|hold| hold.speed_active);
+        state.arrow_hold = Some(SurfaceArrowHold {
+            key,
+            speed_active: false,
+        });
+        start_timer = true;
+    }
+    if restore_speed {
+        let _ = set_current_player_speed(1.0);
+    }
+    if start_timer {
+        unsafe {
+            let _ = SetTimer(
+                Some(hwnd),
+                SURFACE_ARROW_HOLD_TIMER,
+                SURFACE_ARROW_HOLD_MS,
+                None,
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+fn activate_surface_arrow_hold(hwnd: HWND) {
+    unsafe {
+        let _ = KillTimer(Some(hwnd), SURFACE_ARROW_HOLD_TIMER);
+    }
+    let speed = SURFACE_INPUT
+        .get_or_init(|| Mutex::new(SurfaceInputState::default()))
+        .lock()
+        .ok()
+        .and_then(|mut state| {
+            let hold = state.arrow_hold.as_mut()?;
+            if hold.speed_active {
+                None
+            } else {
+                hold.speed_active = true;
+                Some(hold.key.hold_speed())
+            }
+        });
+    if let Some(speed) = speed {
+        let _ = set_current_player_speed(speed);
+    }
+}
+
+#[cfg(windows)]
+fn stop_surface_arrow_hold(hwnd: HWND, key: SurfaceArrowKey) {
+    let hold = SURFACE_INPUT
+        .get_or_init(|| Mutex::new(SurfaceInputState::default()))
+        .lock()
+        .ok()
+        .and_then(|mut state| {
+            if state.arrow_hold.is_some_and(|hold| hold.key == key) {
+                state.arrow_hold.take()
+            } else {
+                None
+            }
+        });
+    if let Some(hold) = hold {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), SURFACE_ARROW_HOLD_TIMER);
+        }
+        if hold.speed_active {
+            let _ = set_current_player_speed(1.0);
+        } else {
+            let _ = seek_current_player(hold.key.seek_seconds());
+        }
+    }
+}
+
+#[cfg(windows)]
 unsafe extern "system" fn surface_wndproc(
     hwnd: HWND,
     message: u32,
@@ -3997,6 +4443,37 @@ unsafe extern "system" fn surface_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     match message {
+        WM_MOUSEMOVE => {
+            emit_surface_pointer_move();
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let key = wparam.0 as u16;
+            if let Some(arrow_key) = SurfaceArrowKey::from_vk(key) {
+                if !surface_keydown_is_repeat(lparam) {
+                    start_surface_arrow_hold(hwnd, arrow_key);
+                }
+                return LRESULT(0);
+            }
+            if key == VK_ESCAPE_CODE {
+                if app_webview_window()
+                    .and_then(|window| window.is_fullscreen().map_err(|error| error.to_string()))
+                    .unwrap_or(false)
+                {
+                    let _ = set_app_window_fullscreen(false);
+                }
+                return LRESULT(0);
+            }
+            if key == VK_SPACE_CODE {
+                let _ = toggle_current_player_pause();
+                return LRESULT(0);
+            }
+        }
+        WM_KEYUP | WM_SYSKEYUP => {
+            if let Some(arrow_key) = SurfaceArrowKey::from_vk(wparam.0 as u16) {
+                stop_surface_arrow_hold(hwnd, arrow_key);
+                return LRESULT(0);
+            }
+        }
         WM_RBUTTONDOWN => {
             if let Ok(mut state) = SURFACE_INPUT
                 .get_or_init(|| Mutex::new(SurfaceInputState::default()))
@@ -4066,6 +4543,10 @@ unsafe extern "system" fn surface_wndproc(
                 let _ = set_current_player_speed(speed);
                 return LRESULT(0);
             }
+            if wparam.0 == SURFACE_ARROW_HOLD_TIMER {
+                activate_surface_arrow_hold(hwnd);
+                return LRESULT(0);
+            }
             if wparam.0 == SURFACE_REWIND_TIMER {
                 let active = SURFACE_INPUT
                     .get_or_init(|| Mutex::new(SurfaceInputState::default()))
@@ -4099,16 +4580,9 @@ fn call_old_surface_wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LP
 
 #[cfg(windows)]
 fn toggle_app_window_fullscreen() -> Result<(), String> {
-    let window = APP_WEBVIEW_WINDOW
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .map_err(|_| "app window lock was poisoned".to_string())?
-        .clone()
-        .ok_or_else(|| "app window was not captured".to_string())?;
+    let window = app_webview_window()?;
     let fullscreen = window.is_fullscreen().map_err(|error| error.to_string())?;
-    window
-        .set_fullscreen(!fullscreen)
-        .map_err(|error| error.to_string())
+    set_app_window_fullscreen(!fullscreen)
 }
 
 #[cfg(windows)]
@@ -4242,6 +4716,13 @@ fn set_current_player_speed(speed: f64) -> Result<(), String> {
     let speed = speed.clamp(0.1, 3.0);
     let speed = format!("{speed:.3}");
     with_current_mpv_player(|player| player.run_command(&["set", "speed", speed.as_str()]))
+}
+
+fn toggle_current_player_pause() -> Result<(), String> {
+    with_current_mpv_player(|player| {
+        let paused = player.property_bool("pause").unwrap_or(false);
+        player.run_command(&["set", "pause", if paused { "no" } else { "yes" }])
+    })
 }
 
 impl PlayerState {
@@ -4580,9 +5061,18 @@ fn call_rclone_start_stream_server(
     bridge_path: &Path,
     config_path: *const c_char,
     remote_path: *const c_char,
+    cache_dir: *const c_char,
+    cache_max_size: *const c_char,
+    cache_max_age: *const c_char,
 ) -> Result<String, String> {
     with_rclone_bridge(bridge_path, |bridge| unsafe {
-        bridge.call_start_stream_server(config_path, remote_path)
+        bridge.call_start_stream_server(
+            config_path,
+            remote_path,
+            cache_dir,
+            cache_max_size,
+            cache_max_age,
+        )
     })
 }
 
@@ -4796,8 +5286,17 @@ impl RcloneBridgeRuntime {
         &self,
         config_path: *const c_char,
         remote_path: *const c_char,
+        cache_dir: *const c_char,
+        cache_max_size: *const c_char,
+        cache_max_age: *const c_char,
     ) -> Result<String, String> {
-        self.call_string((self.start_stream_server)(config_path, remote_path))
+        self.call_string((self.start_stream_server)(
+            config_path,
+            remote_path,
+            cache_dir,
+            cache_max_size,
+            cache_max_age,
+        ))
     }
 
     unsafe fn call_reset(&self) -> Result<String, String> {
@@ -5075,6 +5574,7 @@ pub fn run() {
             toggle_window_fullscreen,
             player_stop,
             player_set_fullscreen,
+            pointer_position,
             set_player_surface
         ])
         .run(tauri::generate_context!())
